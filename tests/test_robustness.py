@@ -64,7 +64,7 @@ dw.configure("PL")
 i15 = pd.date_range("2024-03-01", periods=8, freq="15min", tz=dw.TZ)
 dfp = pd.DataFrame({"P_BalE_aFRR_Up": 400.0, "P_BalE_aFRR_Down": 100.0, "P_DA": 80.0}, index=i15)
 log = {}; out = dw.harmonise_currency(dfp, log)
-print("R4 PL legacy up:", out["P_BalE_aFRR_Up"].isna().all(), "| logged:", "P_BalE_aFRR_Up" in log.get("currency_unconverted", []))
+print("R4 PL legacy up:", out["P_BalE_aFRR_Up"].isna().all(), "| logged:", "P_BalE_aFRR_Up" in log.get("currency_unknown", []))
 # R5 tolerant parser: missing point, A03 direction, A03 curve, two periods
 def per(start, end, pts):
     return (f"<Period><timeInterval><start>{start}</start><end>{end}</end></timeInterval><resolution>PT15M</resolution>"

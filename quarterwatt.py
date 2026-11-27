@@ -1746,7 +1746,7 @@ def run_task(ds, s, e, now):
     if not volatile and not refetch and (existing or (os.path.exists(empty_marker) and not RETRY_EMPTY)
                                          or (os.path.exists(rejected) and not RETRY_REJECTED)):
         return "cached"
-    if volatile and not OFFLINE:                 # recent month already refreshed a few hours ago?
+    if volatile and not OFFLINE and not refetch:  # recent month already refreshed a few hours ago?
         checked = os.path.join(folder, f"{key}.checked")
         stamps = [os.path.getmtime(f) for f in existing + [checked] if os.path.exists(f)]
         if stamps and time.time() - max(stamps) < RESUME_HOURS * 3600:
@@ -2378,7 +2378,7 @@ def harmonise_currency(df, log):
             # currency unknown and not checkable on the data (PLN/BGN/HRK are too
             # close to the euro level): never pass these values on as EUR
             df.loc[legacy, cols] = np.nan
-            log.setdefault("currency_unconverted", []).extend(cols)
+            log.setdefault("currency_unknown", []).extend(cols)
             print(f"   !! {prod} balancing prices: {int(legacy.sum()):,} rows without currency "
                   "information -> left empty (run() fetches them again)")
         elif legacy.any() and own_cur and "P_DA" in df.columns:
@@ -3310,6 +3310,9 @@ def _audit_zone(code):
         for col in man.get("currency_unconverted", []):
             add("FAIL", "currency", f"{col}: currency check/conversion could not run (no exchange "
                 "rates at build time) -> rebuild this zone")
+        for col in man.get("currency_unknown", []):
+            add("WARN", "currency", f"{col}: some raw files carry no currency information; these values "
+                f"were left empty (not wrong) -> run(['{code}']) fetches them again")
         for cv in man.get("currency_conversions", []):
             if cv.get("months_without_rate") or cv.get("values_without_rate_set_NaN"):
                 add("WARN", "currency", f"{cv['column']}: values in months without an exchange rate "

@@ -9,10 +9,11 @@ idx_all = pd.period_range("2010-01", "2026-12", freq="M")
 for cur, v in {"RON": 4.8, "CZK": 25.0, "PLN": 4.3, "HUF": 380, "HRK": 7.5, "TRY": 30.0}.items():
     sb._ECB_CACHE[cur] = pd.Series(v, index=idx_all)
 rng = np.random.default_rng(3)
+TODAY = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")   # one calendar day for all zones (around midnight the local dates differ)
 def zone(code, start="2015-01-01", nan_share=0.03, extra=None, nosolar=False):
     sb.configure(code)
     out = os.path.join(sb.resolve_base_dir(), "output"); os.makedirs(out, exist_ok=True)
-    idx = pd.date_range(pd.Timestamp("2015-01-01", tz=sb.TZ), pd.Timestamp.now(tz=sb.TZ).normalize() - pd.Timedelta(days=2), freq="1h", inclusive="left")
+    idx = pd.date_range(pd.Timestamp("2015-01-01", tz=sb.TZ), pd.Timestamp(TODAY, tz=sb.TZ) - pd.Timedelta(days=2), freq="1h", inclusive="left")
     n = len(idx); h = np.asarray(idx.hour)
     df = pd.DataFrame(index=idx)
     p = 50 + 20*np.sin(h/24*2*np.pi) + rng.normal(0, 15, n); p[rng.random(n) < nan_share] = np.nan

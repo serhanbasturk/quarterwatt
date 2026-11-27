@@ -120,6 +120,8 @@ TESTS = [
    "X2 CZ up: 80.0 | down: 20.0 | Cur cols: [] | how: ['XML currency_Unit']",
    "X3 rejected files: 2 | reason kept: True", "| manifest: 2", "X3 second run Net_Position calls: 0",
    "X4 legacy refetched: True | has Cur now: True", "X4 third run calls: 0",
+   "X4b offline: empty: True | manifest: ['P_BalE_aFRR_Down'] | audit: ['WARN'] | mFRR kept: True",
+   "X4b next run fetches the fresh files again: True | values back: 80.0 | all with Cur: True",
    "X5 RO legacy up (400 RON/5): 80.0",
    "X6 empty months: ['2024-01', '2024-02'] | March kept: 120.0",
    "X7 CH BalE: False | DE BalE: ['BalE_Price_aFRR', 'BalE_Price_mFRR'] | probe: False | volume fn: False"]),

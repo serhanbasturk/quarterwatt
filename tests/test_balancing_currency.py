@@ -63,6 +63,25 @@ a0 = CALLS["a84"]; zone("CZ")
 import pyarrow.parquet as pq
 print("X4 legacy refetched:", CALLS["a84"] - a0 == 1, "| has Cur now:", "Cur_BalE_aFRR" in pq.read_schema(f0).names)
 a0 = CALLS["a84"]; zone("CZ"); print("X4 third run calls:", CALLS["a84"] - a0)
+# X4b the case of 11/2026: RECENT months written a few hours ago without currency column.
+#     Offline rebuild: values left empty, audit WARN (not FAIL, the panel is not blocked);
+#     the next download run fetches them again although they were "just refreshed".
+now = pd.Timestamp.now(tz="Europe/Berlin").normalize()
+rs, re_ = str((now - pd.Timedelta(days=40)).replace(day=1).date()), str(now.date())
+dw._ECB_CACHE["PLN"] = pd.Series(4.0, index=idx_all)
+zone("PL", rs, re_)
+pl = glob.glob("Quarterwatt/data/zones/PL_Poland/raw/BalE_Price_aFRR/*.parquet")
+for fp in pl:
+    d = pd.read_parquet(fp); d[[c for c in d.columns if not c.startswith("Cur_")]].to_parquet(fp)
+dw.OFFLINE = True; mp, hp = zone("PL", rs, re_); dw.OFFLINE = False
+manp = json.load(open("Quarterwatt/data/zones/PL_Poland/output/manifest.json"))
+iss = dw._audit_zone("PL")[0]
+lev = sorted({i["level"] for i in iss if i["check"] == "currency" and "P_BalE_aFRR" in i["message"]})
+print("X4b offline: empty:", bool(hp["P_BalE_aFRR_Up"].isna().all()), "| manifest:", sorted(set(manp.get("currency_unknown", [])))[:1],
+      "| audit:", lev, "| mFRR kept:", bool(hp["P_BalE_mFRR_Up"].notna().any()))
+a0 = CALLS["a84"]; mp, hp = zone("PL", rs, re_)
+print("X4b next run fetches the fresh files again:", CALLS["a84"] - a0 == len(pl), "| values back:", hp["P_BalE_aFRR_Up"].median(),
+      "| all with Cur:", all("Cur_BalE_aFRR" in pq.read_schema(f).names for f in glob.glob("Quarterwatt/data/zones/PL_Poland/raw/BalE_Price_aFRR/*.parquet")))
 # X5 RO legacy files (OFFLINE rebuild) -> checked fallback RON
 dw.OFFLINE = False
 mr, hr = zone("RO")
