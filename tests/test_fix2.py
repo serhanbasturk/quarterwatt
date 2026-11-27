@@ -6,8 +6,8 @@ print("---- RO negative kept:", (ro["P_DA"] < 0).sum() > 0)
 sb.configure("CZ"); cz = table("CZ", imb_factor=25.0); sb._ECB_CACHE["CZK"] = pd.Series(25.0, index=idx_all)
 lg = {}; cz = sb.harmonise_currency(cz, lg); print("CZ imb/DA level:", round(cz["P_Imb_Long"].abs().median() / cz["P_DA"].median(), 2))
 # price bounds
-sb.configure("BG"); b = table("BG"); b.iloc[1000, 0] = 3120.0; b.loc["2023-01-01 10:00", "P_DA"] = 4500.0; b.iloc[2000, 0] = -600
-lg = {}; b = sb.apply_price_bounds(b, lg); print(lg, "| 4500 in 2023 kept:", (b["P_DA"] == 4500).sum())
+sb.configure("BG"); b = table("BG"); b.iloc[1000, 0] = 3120.0; b.loc["2023-01-01 10:00", "P_DA"] = 3900.0; b.iloc[2000, 0] = -600
+lg = {}; b = sb.apply_price_bounds(b, lg); print(lg, "| 3900 in 2023 kept:", (b["P_DA"] == 3900).sum())
 # odd generation columns
 g = pd.DataFrame({"Gen_Fossil_Gas": [1.0, np.nan], "Gen_'Fossil_Gas'_'Actual_Aggregated'": [np.nan, 2.0],
                   "Gen_'Hydro_Pumped_Storage'_'Actual_Consumption'": [np.nan, 3.0], "Gen_'Biomass'_'Actual_Aggregated'": [np.nan, 4.0]})

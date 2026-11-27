@@ -82,6 +82,17 @@ To work on the code or run the tests, clone the repository instead: `git clone h
 
 The data are written to `./Quarterwatt/`.
 
+## Research methods
+
+Besides the data, the module holds the definitions that analyses of industrial electricity use share, so that results stay comparable:
+
+* `profile_cost`: load-weighted price of a profile and the decomposition of its premium into correlation and variability;
+* `price_shape`: daily shape of the price (midday trough, evening peak, spread, persistence of the hourly ranking);
+* `shift_value` and `storage_value`: what load shifting and a battery can earn, planned with the day-ahead prices or with last week's prices;
+* `build_research_panel()`: all of this for every zone, month and year, ready for cross-zone comparisons.
+
+See [Handbook § 16](docs/HANDBOOK.md#16-research-methods-and-the-research-panel).
+
 ## Documentation
 
 * **[Handbook](docs/HANDBOOK.md):** setup, data model, every variable, analysis recipes, quality checks, troubleshooting, guidance for theses, how to extend the code.
@@ -94,7 +105,7 @@ The data are written to `./Quarterwatt/`.
 python tests/run_tests.py
 ```
 
-There are 22 offline tests, and no API key is needed because every source is simulated. One of them, the API contract test, checks every ENTSO-E request in every zone against the installed `entsoe-py`. Another runs the examples of the handbook, so the documentation stays correct. The suite passes under pandas 2.2, 3.0 and 3.1. GitHub Actions runs the suite on every push.
+There are 23 offline tests, and no API key is needed because every source is simulated. One of them, the API contract test, checks every ENTSO-E request in every zone against the installed `entsoe-py`. Another runs the examples of the handbook, so the documentation stays correct. The suite passes under pandas 2.2, 2.3, 3.0 and 3.1. GitHub Actions runs the suite on every push.
 
 ## Citation
 

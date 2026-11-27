@@ -15,7 +15,9 @@ def fake(url, timeout=None, **k):
         return R(200, js={"rates": {"2017-03-01": {"PLN": 4.3}, "2017-03-15": {"PLN": 4.5}, "2019-01-02": {"PLN": 4.28}}})
     return R(503)
 sb.requests.get = fake
-r = sb.ecb_rates("PLN"); print("frankfurter:", r["2017-03"], len(r), os.path.exists("Quarterwatt/fx_rates/EUR_PLN_monthly.csv"))
+r = sb.ecb_rates("PLN")
+months = len(pd.period_range("2017-03", pd.Timestamp.now().strftime("%Y-%m"), freq="M"))      # filled up to the current month
+print("frankfurter:", r["2017-03"], len(r) == months, os.path.exists("Quarterwatt/fx_rates/EUR_PLN_monthly.csv"))
 sb._ECB_CACHE.clear(); mode["fr"] = False
 r = sb.ecb_rates("PLN"); print("saved copy:", r["2017-03"])
 sb._ECB_CACHE.clear(); print("none:", sb.ecb_rates("CZK"))

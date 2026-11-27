@@ -39,5 +39,7 @@ for i, b in enumerate(blocks):
     except Exception as ex:
         print(f"recipe {i} failed: {type(ex).__name__}: {ex}\n{b}")
 print(f"handbook recipes run: {ok}/{len(blocks)}")
+print("methods in the handbook:", 0.9 < ns["res"]["pcf"] < 1.2, "| shift window:", 0.8 < ns["pcf_shift"] < 1.3,
+      "| naive <= informed:", 0 < ns["naive"]["saving"] <= ns["informed"]["saving"], "| battery > 0:", ns["battery"]["revenue_year"] > 0)
 print("lwaec plausible:", 60 < ns["lwaec"] < 110, "| profile factor:", round(ns["lwaec"] / ns["baseload"], 3) > 1,
       "| capture years:", list(ns["capture"].index), "| joined rows:", len(ns["both"]), "| wide cols:", sorted(ns["wide"].columns))

@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.3 (2026-11-27)
+
+After the update run `qw.finalize(qw.COUNTRIES, research=True)` once: every zone is rebuilt from its raw files (no downloads), then audit, panel and research panel.
+
+**Fixes**
+
+* **Renewables sum.** `VRE_Generation`, `Residual_Load` and `VRE_Share_of_Load` were empty for a zone until its last solar or wind type started to report (France until 2023, Italy until 2022, Poland until 2026). Now: offshore wind counts as zero before its first report if the fleet was then still small (below 2 % of load), a column that never reports is ignored, and the sum stays empty only while solar or onshore wind is unreported. New column `VRE_Types_Reporting`. The panel has `solar_share`, `wind_share`, `VRE_share_lb` (lower bound without assumptions) and the coverage columns `VRE_hours`, `solar_hours`, `wind_hours`, `Load_hours`, `VRE_types_min`, `VRE_types_zone`. The audit lists zones with a short renewables sum as INFO.
+* **Day-ahead price limits by delivery day.** The limits are now −500 / 3000, from 11.05.2022 −500 / 4000 and from 29.05.2026 −600 / 4000 EUR/MWh (`SDAC_PRICE_LIMITS`). Before, a valid price between −600 and −500 would have been deleted, and the maximum was set to 5000, which never applied.
+* A test with a fixed end date failed two weeks after it was written; test data now end relative to today. Tests that treat warnings as errors no longer fail on a warning raised inside pandas 2.3 with numpy 2.5.
+* `rebuild(resume=True)` and `finalize(..., resume=True)` continue a long offline rebuild after a disconnect.
+
+**New: research methods and research panel** (Handbook § 16)
+
+* `profile_cost`, `reference_profile`, `price_shape`, `shift_value`, `storage_value`, `storage_dispatch`, `lagged_price`, `hourly_blocks`, `capture_ratio`.
+* `build_research_panel()` writes `research_yearly.csv`, `research_monthly.csv`, `research_daily.parquet`, a dictionary and a provenance file: price shape, profile cost factors, value of load shifting and of storage with and without price knowledge, the gain from 15-minute prices, German reserve capacity prices, per zone and period with coverage. IT_SUD and IT_SICI are included as price-only zones.
+* `provenance()` / `write_provenance()` stamp results with code, data and method versions.
+* Reference table `institutions` (market rules with source and verification status). `zones.csv` has the column `price_zone`.
+* New dependency: `scipy` (linear program of the storage value).
+
+**Documentation**
+
+* Handbook: § 16, warning on the `raw_combined` tables (no currency conversion), measurement years of the SME profiles.
+
 ## 1.2 (2026-11-09)
 
 * `clean_storage()` no longer deletes folders in `Quarterwatt/` that Quarterwatt did not create (for example your own `analysis/` folder); it only names them.

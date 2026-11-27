@@ -1,6 +1,6 @@
 # Quarterwatt Handbook
 
-*For students, thesis writers and researchers who work with Quarterwatt data. Version 1.2 (November 2026).*
+*For students, thesis writers and researchers who work with Quarterwatt data. Version 1.3 (November 2026).*
 
 ---
 
@@ -21,6 +21,7 @@
 13. [Guidance for theses](#13-guidance-for-theses)
 14. [For developers: how the code works and how to extend it](#14-for-developers-how-the-code-works-and-how-to-extend-it)
 15. [Function reference](#15-function-reference)
+16. [Research methods and the research panel](#16-research-methods-and-the-research-panel)
 
 ---
 
@@ -144,10 +145,12 @@ Quarterwatt/
 │   ├── panel/                     ← start here
 │   │   ├── panel_core_1h.parquet  all zones, hourly, core columns, long format (UTC)
 │   │   ├── panel_monthly.csv, panel_yearly.csv
+│   │   ├── research_yearly.csv, research_monthly.csv, research_daily.parquet,
+│   │   │   research_dictionary.csv, RESEARCH_PROVENANCE.json   (see § 16)
 │   │   ├── zones.csv, data_dictionary.csv (meaning, unit, licence of every column),
 │   │   │   data_dictionary_raw.csv (the raw-only tables of output/raw_combined)
 │   │   └── VERSION.json           data version (YYYY.MM), code version, data_until
-│   └── reference/                 levies, standard load profiles, SME profiles
+│   └── reference/                 levies, standard load profiles, SME profiles, market rules
 ├── audit/                         audit_summary.csv, audit_issues.csv, run_state.json
 ├── fx_rates/                      exchange rates used (copy, for reproducibility)
 └── website/                       derived, publishable indicators (planned)
@@ -275,7 +278,15 @@ Every column of every zone is documented in `data/panel/data_dictionary.csv`, wi
 * `CO2_*`
 * weather and flags
 
-`panel_monthly.csv` and `panel_yearly.csv` contain averages, sums and load-weighted prices per zone.
+`panel_monthly.csv` and `panel_yearly.csv` contain averages, sums and load-weighted prices per zone. Their renewable columns need care:
+
+| Column | Meaning |
+|---|---|
+| `solar_share`, `wind_share` | Solar and wind generation divided by load, each over the hours in which it is known. Use these when a zone reports one technology later than the other. |
+| `VRE_share` | Solar + wind divided by load, only for hours in which every reported type has a value (`VRE_hours` = number of such hours, `Load_hours` = hours with load; `solar_hours`, `wind_hours` likewise). Offshore wind counts as zero before its first report, if the fleet was then below 2 % of load (a new fleet; `qw.OFFSHORE_ZERO_MAX_SHARE`). The value is empty while solar or onshore wind is not yet reported. In the first year of a series it describes the reported hours only: compare `VRE_hours` with `Load_hours`. |
+| `VRE_share_lb` | Lower bound without any assumption: the types reported in each hour only. It jumps when a type starts to report. It is complete where `VRE_types_min` (fewest types reported in an hour of the period) equals `VRE_types_zone` (types the zone reports at all). |
+
+`zones.csv` names the bidding zone whose price is `P_DA` in the column `price_zone` (for Italy: IT_NORD).
 
 ---
 
@@ -285,7 +296,7 @@ Every column of every zone is documented in `data/panel/data_dictionary.csv`, wi
 
 | Rule | What it does |
 |---|---|
-| Price bounds | Day-ahead prices outside the SDAC limits are set empty. The limits are −500 and 3000 EUR/MWh, and from 10.05.2022 the upper limit is 5000. The rule is not applied to IE_SEM and TR. |
+| Price bounds | Day-ahead prices outside the harmonised SDAC limits of their delivery day are set empty. The limits are −500 and 3000 EUR/MWh; from delivery day 11.05.2022 the maximum is 4000; from delivery day 29.05.2026 the minimum is −600. They are kept in `qw.SDAC_PRICE_LIMITS` and in the reference table `institutions`. The rule is not applied to IE_SEM and TR. |
 | A03 gaps | ENTSO-E sends repeated prices only once (curve type A03). Interior gaps of up to 8 h are filled with the last price and marked in `Flag_P_DA_Filled`. |
 | Load | Values ≤ 0 and spikes more than 40 % of typical load away from the 5-hour median are set empty. |
 | Single-price systems | `P_Imb_Short` exactly 0 in more than half of a month while `P_Imb_Long` has values → `P_Imb_Short` is set empty for that month. |
@@ -338,6 +349,9 @@ The audit checks each zone for data errors. It does not make zones or years comp
 | **15-min prices** | Since 01.10.2025 the hourly table averages four quarter-hour prices; spreads and negative-price counts are smaller than in the 15-min table (DE: daily spread about −15 %). The panel therefore has both `neg_price_hours` / `daily_spread_mean` (hourly) and `neg_price_qh_hours` / `daily_spread_qh_mean` (15-min). Battery and 15-min flexibility analyses need the 15-min table. |
 | **CO₂** | Average intensity of **domestic generation** with fixed factors per technology; imports and `Gen_Other` are not included. It is not a marginal emission factor. |
 | **Partial years** | The current year ends at the last download. Label it "YTD" in tables. |
+| **Renewable shares** | Zones report solar and wind from different dates (France offshore from 2023, Poland solar from 2020, Finland solar from 2022). `VRE_Generation` and `Residual_Load` are empty while solar or onshore wind is unreported, because the missing fleet was not small. For long series use `wind_share` and `solar_share` of the panel separately; the audit lists the affected zones as INFO ("derived"). |
+| **`raw_combined` tables** | They hold the series as delivered: no currency conversion, no gap filling, no price bounds. Polish day-ahead prices in `raw_combined` are in PLN from 2017-03 to 2019-11. Use the zone tables (`_15min`, `_1h`) for analyses; use `raw_combined` only for the tables that exist nowhere else (reserves, Eurostat, fuels, installed capacity). |
+| **Italy's south** | Negative and zero prices occur in the southern zones, not in IT_NORD. The research panel (§ 16) therefore adds IT_SUD and IT_SICI as price-only zones. |
 
 ### Provenance
 
@@ -376,6 +390,24 @@ de = qw.load_zone("DE", ["P_DA", "Load_Actual"]).loc["2024"]
 lwaec = (de.P_DA * de.Load_Actual).sum() / de.Load_Actual.sum()
 baseload = de.P_DA.mean()
 print(f"LWAEC {lwaec:.1f} EUR/MWh, baseload {baseload:.1f}, profile factor {lwaec / baseload:.3f}")
+```
+
+**The same with the research methods (§ 16), and why the profile is cheaper or dearer than the average:**
+```python
+de = qw.load_zone("DE", ["P_DA", "Load_Actual"]).loc["2024"]
+res = qw.profile_cost(de.Load_Actual, de.P_DA)       # lwaec, baseload, pcf, corr, cv_load, cv_price
+shift = qw.reference_profile(de.index, "single_shift")               # Mon-Fri 08-17
+pcf_shift = qw.profile_cost(shift, de.P_DA)["pcf"]
+```
+
+**Value of load shifting and of a battery, with and without knowing the prices:**
+```python
+full = pd.read_parquet(...15min...).P_DA
+px = full.loc["2025-06"]
+flat = pd.Series(1.0, index=px.index)                                # 1 MW, always on
+informed = qw.shift_value(flat, px, share=0.10, cap=1.5)             # plans with the day-ahead prices
+naive = qw.shift_value(flat, px, share=0.10, cap=1.5, plan=qw.lagged_price(full, 7))   # plans with last week's prices
+battery = qw.storage_value(px, hours=2, rte=0.88, cycles=1)          # kEUR per MW and year: battery["revenue_year"]
 ```
 
 **Solar capture price and negative-price hours per year:**
@@ -418,7 +450,8 @@ both = pd.concat([prof.rename("kW"), px], axis=1, join="inner")   # same tz-awar
 |---|---|---|
 | `levies` | German levies and taxes 2015–2026 (EEG, KWKG, § 19 StromNEV, offshore, AbLaV, electricity tax) by category, ct/kWh, with `valid_from`/`valid_to` (EEG 2022 split at 01.07.) | official publications; category A complete, B/C partial. **Check before use.** |
 | `slp` | BDEW standard load profiles (h0, g0–g6, l0–l2), 15 min, 2015–2027, kW per 1 MWh/a | demandlib (BDEW) |
-| `braeuer` | Measured 15-min load of 50 German SME plants, 2016 and 2017, interval start, Europe/Berlin | Braeuer et al. (2020), Zenodo 10.5281/zenodo.3899018, CC BY 4.0. The 2017 file lacks its last 100 quarter-hours. |
+| `braeuer` | Measured 15-min load of 50 German SME plants, interval start, Europe/Berlin. 20 plants were measured in 2016 and 30 other plants in 2017: each profile covers one year. | Braeuer et al. (2020), Zenodo 10.5281/zenodo.3899018, CC BY 4.0. The 2017 file lacks its last 100 quarter-hours. |
+| `institutions` | Market rules that analyses need: day-ahead price limits, 15-minute market time unit, bidding-zone split, reserve auction formats, imbalance regimes. One row per rule with `valid_from`, `source` and `status`. | Own compilation. `status` = `verified` (checked against the source named) or `reported` (from secondary material: **verify before citing**). |
 
 ---
 
@@ -525,16 +558,107 @@ The column `licence` in `data_dictionary.csv` gives this per variable.
 | Function | What it does |
 |---|---|
 | `run(countries=None, force=False)` | download/update zones; resumable; `force=True` processes zones again |
-| `finalize(rebuild_zones=None)` | FX check → (offline rebuild) → audit → panel → README → `VERSION.json` |
+| `finalize(rebuild_zones=None, research=False)` | FX check → (offline rebuild) → audit → panel → README → `VERSION.json`; with `research=True` also the research panel |
+| `build_research_panel(zones=None, force=False)` | research methods applied to every zone (§ 16) |
+| `profile_cost`, `reference_profile`, `price_shape`, `shift_value`, `storage_value`, `storage_dispatch`, `lagged_price`, `hourly_blocks`, `capture_ratio`, `day_matrix` | research methods (§ 16) |
+| `provenance()`, `write_provenance(folder)` | what a result was built with (code, data and method versions, parameters) |
 | `rebuild(countries=None)` | rebuild tables from raw files, no downloads |
 | `audit(zones=None)` | quality checks, writes `audit/` |
 | `build_panel(zones=None)` | combined panel |
 | `status(countries=None)` | overview of downloaded zones (no downloads) |
 | `load_zone(code, columns=None, utc=False)` | hourly table of one zone |
 | `load_panel(columns=None, zones=None)` | combined hourly panel, long format, UTC |
-| `update_reference(force=False)`, `load_reference(name)` | reference data (`'levies'`, `'slp'`, `'braeuer'`) |
+| `update_reference(force=False)`, `load_reference(name)` | reference data (`'levies'`, `'slp'`, `'braeuer'`, `'institutions'`) |
 | `credentials_check()`, `api_check()`, `fx_check()` | diagnostics |
 | `clean_storage(delete=False)` | list (or remove) files the code no longer uses |
 | `configure(code)` | switch the active zone (used internally; useful in your own loops) |
 
 Zone groups: `qw.CORE`, `qw.NORDIC`, `qw.CEE`, `qw.OTHER`, `qw.TURKEY`; all zones: `qw.COUNTRIES`.
+
+---
+
+## 16. Research methods and the research panel
+
+The data lake answers "what was the price?". The research methods answer the questions that analyses of industrial electricity use ask again and again, with one set of definitions so that results from different theses and papers can be compared.
+
+### The chain
+
+Two technologies move electricity in time: a plant that shifts load, and a store that charges and discharges. For both, the value that remains is smaller than the value the prices seem to offer. The methods measure the first steps of that chain:
+
+| Step | Question | Measured by |
+|---|---|---|
+| 0 Signal | What does the price structure offer, and to whom? | price shape, profile cost factor |
+| 1 Technical constraint | What is left with a limited shiftable share, a load cap, a storage size and efficiency? | `shift_value`, `storage_value` |
+| 2 Information | What is left when the plan is made without knowing the prices? | the same functions with `plan=`; `capture_ratio`; rank persistence |
+| 3 Pricing and tariffs, 4 financing, 5 persistence | | not in the code (grid charges and levies: see `levies`; reserve prices: `cap_*`) |
+
+The common measure is the **capture ratio**: the realised value divided by the value of the step before.
+
+### Definitions
+
+**Profile cost.** `profile_cost(load, price)` returns the load-weighted average price `lwaec = Σ L·p / Σ L`, the time-weighted average `baseload` over the same intervals, and the profile cost factor `pcf = lwaec / baseload`. A flat profile has `pcf = 1`. The function also returns the three numbers that explain the factor:
+
+`pcf − 1 = corr(L, p) × CV(L) × CV(p)`
+
+A profile pays more than the average only if its load is correlated with the price, and the premium grows with the variability of load and of price. In the literature the same ratio appears as "load-weighted price", "incidence index" or, for generators, "value factor" or "capture rate".
+
+**Reference profiles.** `reference_profile(index, kind)` gives working-time profiles that are the same in every zone and year: `single_shift` (Mon–Fri 08–17), `two_shift` (Mon–Fri 06–22), `night_shift` (nights that start Mon–Fri, 22–06), `baseload`. Public holidays are non-working days if you pass the zone's `Is_Public_Holiday` column. With these 0/1 profiles the factor is the mean price of the working window relative to the mean price of all hours. They are not measured plants; use measured profiles (`braeuer`, your own) for statements about firms.
+
+**Price shape.** `price_shape(price)` describes each day: mean, spread at the market resolution and of the hourly means, negative hours, the mean price of four clock windows (night 00–06, morning 06–10, midday 11–15, evening 18–21) and the rank correlation of the day's 24 hourly prices with those of the day before (`rank_d1`) and of the same weekday one week before (`rank_d7`). A high rank correlation means that yesterday's cheap hours are today's cheap hours: the plan needs no forecast.
+
+**Load shifting.** `shift_value(load, price, share, cap, plan)` solves, for each day,
+
+`min Σ plan_t·x_t   subject to   Σ x_t = Σ L_t,   (1 − share)·L_t ≤ x_t ≤ max(cap × mean(L), (1 − share)·L_t)`
+
+and pays the result at `price`. Energy stays within the day; `cap` must be at least 1. The problem is a continuous knapsack and is solved exactly. Intervals with the same plan price are filled evenly, so the result does not depend on their order. With `plan=None` the plan uses the day-ahead prices themselves, which are published before the day begins; this is the informed case, not hindsight.
+
+**Storage.** `storage_value(price, hours, rte, cycles, plan)` optimises a 1 MW store for each day on its own (linear program, HiGHS): state of charge between 0 and `hours` MWh, empty at the start and at the end of the day, efficiency `√rte` in each direction, charging plus discharging within 1 MW, at most `cycles` full cycles. `storage_dispatch` returns the schedule of one day. Among intervals with exactly the same plan price the earlier one counts as cheaper, and a plan that is constant within each hour gives a schedule that is constant within each hour; both rules make the schedule unique. A day with a missing price is left out. The result is a **ceiling for one market**: no fees, no degradation cost, no grid charges, no reserve or intraday revenue, no carry-over between days.
+
+**Information.** `lagged_price(price, days)` gives the price of the same clock time `days` days before (clock time, so the daily pattern stays aligned across clock changes; real gaps stay empty). Passing it as `plan` models a planner who expects last week's (7) or yesterday's (1) pattern. The value is then paid at the true prices.
+
+**15 minutes.** `hourly_blocks(price)` replaces each price by the mean of its hour (an hour with a missing quarter has no block price). Comparing a value at the market resolution with the value at these block prices shows what the 15-minute day-ahead market (since delivery day 01.10.2025) adds.
+
+### The research panel
+
+`qw.build_research_panel()` (or `qw.finalize(research=True)`) applies these methods to every zone and writes into `data/panel/`:
+
+| File | Content |
+|---|---|
+| `research_yearly.csv`, `research_monthly.csv` | one row per zone and period; ready for cross-zone comparisons and panel regressions |
+| `research_daily.parquet` | one row per zone and local day: the building blocks (sums, daily values) from which other periods can be aggregated |
+| `research_dictionary.csv` | every column with meaning, unit and step of the chain |
+| `RESEARCH_PROVENANCE.json` | code version, data version, method version, parameters, zones |
+
+Main columns:
+
+| Column | Meaning |
+|---|---|
+| `days`, `days_valid`, `coverage`, `complete` | calendar days of the period inside the zone's price range, days with enough prices, their ratio, and whether the period is complete (0 for the running year) |
+| `p_mean`, `p_cv`, `spread`, `spread_h`, `neg_hours` | level, relative volatility, mean daily spread (market resolution / hourly means), negative hours |
+| `ratio_night`, `ratio_morning`, `ratio_midday`, `ratio_evening` | mean price of the clock window / mean price (both as means of the daily values) |
+| `rank_d1`, `rank_d7` | persistence of the daily ranking of hours |
+| `pcf_single_shift`, `pcf_two_shift`, `pcf_night_shift`, `pcf_load` | profile cost factors of the reference profiles and of the zone's system load; `corr_load`, `cv_load` explain `pcf_load` |
+| `flex_value`, `flex_value_d1`, `flex_value_d7`, `flex_capture_d1`, `flex_capture_d7` | saving of a flat profile in EUR per MWh consumed (10 % shiftable, cap 1.5): planned with the day-ahead prices, with yesterday's, with last week's; and the shares captured |
+| `storage_value`, `storage_value_d7`, `storage_capture_d7`, `storage_days` | arbitrage ceiling of a 2 h store (88 %, one cycle) in kEUR per MW and year; with last week's prices as plan; number of days behind it |
+| `flex_qh_gain`, `storage_qh_gain`, `qh_days` | what the 15-minute resolution adds, from complete days with 15-minute prices only, and their number |
+| `cap_<product>_<direction>` | Germany: mean capacity price of regelleistung.net in EUR/MW/h (× 8.76 = kEUR per MW and year if every block were sold to that product) |
+| `solar_share`, `wind_share`, `VRE_share`, `Load_TWh`, `Net_Import_TWh`, `Temp_mean_C`, … | explanatory variables from `panel_yearly.csv` / `panel_monthly.csv` |
+
+Rules that keep the numbers honest:
+
+* A day counts if at least 83 % of its intervals have a price (20 of 24 hours). A month or year is left **empty** if fewer than 90 % of its days count. `coverage` shows why. The same 90 % rule empties `VRE_share`, `solar_share` and `wind_share` in these tables when they rest on too few hours of the period.
+* Capture ratios compare the two plans on the same days and the same intervals.
+* Flexibility values use a **flat** profile, so that zones and years differ only by their prices. For real plants call `shift_value` with the measured profile.
+* The parameters are in `qw.RESEARCH_PARAMS`. If you change them, every zone is recomputed and the new values are written to the provenance file. State them in your methods section.
+* `IT_SUD` and `IT_SICI` are price-only zones (`price_only = 1`): their prices are stored in Italy's table; they have no load and no generation.
+* The first run needs several minutes per ten zones, because the storage value is one optimisation per zone and day. It saves after every zone: after a disconnect, start it again. Later runs reuse `research_daily.parquet` and recompute only the last 70 days, unless the stored days no longer match the data (prices, their order, the working calendar, the load). `build_research_panel(zones=[...], force=True)` recomputes chosen zones completely.
+
+### Provenance
+
+`qw.write_provenance(folder)` writes a `PROVENANCE.json` with the code version, the data version, the library versions and the method parameters. Put one next to every table and figure that goes into a thesis or paper, and cite the data version and the code version in the text.
+
+```python
+out = "/content/drive/MyDrive/Quarterwatt/analysis/my_thesis"
+qw.write_provenance(out, question="profile cost of the pilot plant", zones=["DE"])
+```
+

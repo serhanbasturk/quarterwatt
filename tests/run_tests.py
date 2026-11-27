@@ -26,15 +26,16 @@ TESTS = [
    "Jan 2 00-05 (CET day starts 00:00, previous = none) : [23.0, 23.0, 23.0, 23.0, 23.0, 29.0]",
    "Jan 3 full NaN stays: True | end stays NaN: True"]),
  ("FX fallback frankfurter / saved copy / none", "test_fx.py", "", [
-   "frankfurter: 4.4 117 True", "saved copy: 4.4", "none: None", "values kept: 200.0"]),
+   "frankfurter: 4.4 True True", "saved copy: 4.4", "none: None", "values kept: 200.0"]),
  ("FX fallback FRED", "test_fred.py", "", ["4.28 4.29", "RON: None"]),
  ("CZ rule, price bounds, generation columns, IT CO2, NTP 400", "test_fix2.py", "", [
-   "CZ imb/DA level: 1.0", "4500 in 2023 kept: 1", "'Gen_Fossil_Gas': [1.0, 2.0]",
+   "CZ imb/DA level: 1.0", "3900 in 2023 kept: 1", "'Gen_Fossil_Gas': [1.0, 2.0]",
    "['Gen_Biomass', 'Gen_Hydro_Pumped_Storage_Consumption', 'Gen_Solar']", "= 269.0", "DE unchanged: 24.0", "ntp: 200"]),
  ("audit detects wrong currency / missing zone", "test_panel.py", "", [
    "P_DA >1.7x continental median in 3 months", "no hourly table found (not downloaded yet?) -> not in the panel"]),
  ("35-zone stress: audit + panel + finalize", "test_stress.py", "", [
-   "hourly panel : 3,632,159 rows", "{'DE': 103776, 'TR': 103775}", "   none", "zones: {'PASS': 35}"]),
+   "| rows per zone as expected: True", "load_panel: ['DE', 'TR'] | DE one hour more than TR (time zones): 1",
+   "   none", "zones: {'PASS': 35}"]),
  ("edge cases: BG switch, FX gaps, yearly aggregation, state", "test_review.py", "", [
    "R4 hours still in BGN: 0 | hours wrongly divided: 0", "R5 skipped logged: ['P_DA (reference SK missing)']",
    "R6 imb 2017 NaN: True | 2019 value: 50.0 | logged: [36]", "R7 yearly max: 999.0 | loadweighted: 31.489 expected 31.489 | col: True",
@@ -67,7 +68,7 @@ TESTS = [
    "K3 utc steps: [Timedelta('0 days 00:15:00')] | midnight value: 0.0 | IP2: 3.5", "summer 00:00 local = row of 23:00 UTC+1: 92.0",
    "K4 2017 n: {'P1': 35039, 'P2': 35040} | unique: True | tz: Europe/Berlin | utc steps: [Timedelta('0 days 00:15:00')]",
    "K5 rebuilt: True 4",
-   "K7 version: 1.2 | no credentials: True"]),
+   "K7 version: 1.3 | no credentials: True"]),
  ("v1.1: regelleistung harmonisation, quarter-hour panel indicators, dictionary units and licences", "test_v11.py", "", [
    "H1 old per hour: [10.0] | new: [12.0] | raw kept: True",
    "H2b DST 00-04 (5 h): 4.0 | per-hour column wins: [7.0] | FCR local price: [20.0, 20.0, 10.0, 20.0] | twice: True | only MIN: []",
@@ -78,12 +79,42 @@ TESTS = [
    "H3 unknown licences: [] | empty units: []",
    "H4 Oct neg hours hourly / qh: 0 7.75 | spread hourly / qh: 55.0 220.0", "H4 without p15 no qh cols: True",
    "H5 raw tables: [['DE', 'raw_combined/RL_aFRR.parquet', 'regelleistung.net - derived only, TSO consent required']]",
-   "H5 timestamp listed: False | qh cols: True | DE Oct qh neg: 7.75", "H6 version: 1.2"]),
+   "H5 timestamp listed: False | qh cols: True | DE Oct qh neg: 7.75", "H6 version: 1.3"]),
+ ("v1.3: research methods (profile cost, price shape, load shifting, storage, information), research panel, price limits, renewables sum", "test_research.py", "", [
+   "M1 identity pcf-1 = corr*cv*cv: True | flat profile: 1.0 | coverage: 0.9984 | empty load: True",
+   "M2 shift = linear program: True | day lengths: [92, 96, 100] | day with gaps left out: True | saving > 0: True | more share, more saving: True | share 0: True",
+   "M3 lag keeps the clock time across the clock change: True | first week empty: True | naive <= informed: True | capture in (0,1): True",
+   "M4 storage, two-price day: 185.0582 = analytic 185.0582 | cycles: 1.0 | flat price: True",
+   "M5 dispatch feasible: True | ends empty: True | converter: True | cycle limit: True",
+   "M6 more cycles: True | lossless: True | week-old plan: True | hourly prices on a 15-min grid: True | 15-min worth more than hourly blocks: True",
+   "M7 profile hours: {'baseload': 8760, 'single_shift': 2349, 'two_shift': 4176, 'night_shift': 2088} | holiday off: 0.0 | no night shift into the day after a holiday: 0.0 | Fri night runs into Sat: 6.0",
+   "M8 shape of price = hour + 10: {'p_night': 12.5, 'p_morning': 17.5, 'p_midday': 22.5, 'p_evening': 29.0, 'spread': 23.0, 'spread_h': 23.0, 'rank_d1': 1.0, 'rank_d7': 1.0} | pcf single shift: 1.0233 = 22/21.5",
+   "M9 equal plan prices: order of the intervals does not matter: True | energy kept: True | cap < 1 refused: True | storage schedule unique: True",
+   "M10 a real gap is not filled by the lag: 3 | skipped hour is: True | hour with a missing quarter has no block price: 4 | 25-hour day: 70.0 70.0 | hourly load on 15-min prices, coverage: 0.25 | night shift, first morning (a Monday / a Tuesday): 0.0 6.0",
+   "P1 kept after the limits of the delivery day: [0, 0, 1, 0, 0, 1, 0] [1, 1, 1, 1, 1, 1, 1] | removed: 5", "P1 TR untouched: 7",
+   "P2 VRE by year: [nan, 300.0, 308.8, 315.0] | gap stays empty: 0 | residual 2023-01: 700.0 | types: [1, 2, 3]",
+   "'VRE_share': [nan, 0.3, 0.309, 0.315], 'solar_share': [nan, 0.1, 0.1, 0.1], 'wind_share': [0.2, 0.2, 0.209, 0.215], 'VRE_share_lb': [0.2, 0.3, 0.309, 0.314], 'VRE_types_min': [1, 2, 2, 2], 'VRE_types_zone': [3, 3, 3, 3]} | hours 2021: 0 8760",
+   "P2 empty column ignored: 300.0 | no VRE columns: True | large late series is not assumed zero: True 450.0",
+   "R1 zones: ['DE', 'IT', 'IT_SUD'] | price only: {'DE': 0, 'IT': 0, 'IT_SUD': 1} | IT_SICI (no series) skipped: True",
+   "R2 DE 2025: days 365 365 complete 1 | p_mean 61.8 | midday < 1 < evening: True | pcf single < night: True | pcf load 1.001 | rank d1, d7 in (0.5, 1): True",
+   "R3 chain: flex 3.95 >= d1 True >= d7 True | capture d7 in (0.5, 1): True | storage 62.7 > d7: True | capture in (0.3, 1): True",
+   "R4 day with a missing quarter-hour: valid 30 | storage days 29 | days behind the 15-min gains 29 | before 10/2025: 0",
+   "R4 15-min gains only since 10/2025: True | True True | spread > hourly spread: True | equal before: True",
+   "R5 reserve prices DE: 15.0 12.0 | merged shares: 0.127 0.18 0.307 | south cheaper at midday: True | IT_SUD starts 2025-03: 306 0 | no load for a price-only zone: True",
+   "R6 files: True | provenance: 1.3 0.1 True ['DE', 'IT', 'IT_SUD'] | every column described: True | steps: ['0 signal', '1 constraint', '2 information', 'explanatory'] | daily rows per zone: True",
+   "R7 second run reuses the daily table: True | identical: True", "IT: stored days differ from the data -> recomputed completely",
+   "R7 changed history is noticed: True True | zones not asked for are kept: ['DE', 'IT', 'IT_SUD'] True",
+   "method parameters changed -> the daily table is rebuilt for every zone", "R8 parameter change rebuilds every zone: ['DE', 'IT', 'IT_SUD'] True True | stamped: 0.2",
+   "R9 month before the series starts is absent: True | coverage rule: True",
+   "R10 market rules: 16 rows | price limits agree with the code: True | limits: ('2026-05-29', -600.0, 4000.0) | status values: ['reported', 'verified']",
+   "R11 version: 1.3"]),
  ("resume after a disconnect (zones and recent months)", "test_resume.py", "", [
    "T1 first run calls > 50: True | state: ['BE', 'NL'] True", "T2 second run calls: 0",
    "T3 resume NL calls (smoke test only): 1 | NL back in state: True", "T4 .empty for recent months: 0 | .checked: True",
    "T5 force refetches (smoke only, files fresh): 1", "T6 stale -> full refetch: True", "T7 data kept: True",
-   "T8 rebuild ignores state, no calls: 0"]),
+   "T8 rebuild ignores state, no calls: 0",
+   "T9 resume skips rebuilt zones: True True | second time both: True | without resume none: True | download state kept: True",
+   "T10 other code version rebuilds again: True"]),
  ("balancing price currency from the XML, refetch of files without currency, HTTP 400 kept, single-price systems, CH excluded", "test_balancing_currency.py", "", [
    "X1 cols: ['P_BalE_aFRR_Down', 'P_BalE_aFRR_Up', 'Cur_BalE_aFRR'] | up: 700.0 | cur: 946.0 | rows: 8",
    "X2 CZ up: 80.0 | down: 20.0 | Cur cols: [] | how: ['XML currency_Unit']",
@@ -101,7 +132,7 @@ TESTS.append(("robustness: open month rebuild, key masking, resume with failures
     "R5 down points: 3 | sym (A03 curve, 1 point -> 4): 4 | up over two periods: 8 | cur: 985.0",
     "R6 missing weather hours: {'TR': 0, 'FR': 0}", "R11 Jan emptied: True | Feb kept: True"]))
 TESTS.append(("handbook recipes run on synthetic data", "test_handbook.py", "",
-              ["handbook recipes run: 9/9", "lwaec plausible: True | profile factor: True | capture years: [2023, 2024, 2025] | joined rows: 200 | wide cols: ['DE', 'FR', 'PL']"]))
+              ["handbook recipes run: 11/11", "methods in the handbook: True | shift window: True | naive <= informed: True | battery > 0: True", "lwaec plausible: True | profile factor: True | capture years: [2023, 2024, 2025] | joined rows: 200 | wide cols: ['DE', 'FR', 'PL']"]))
 TESTS.append(("API contract: every ENTSO-E call matches the installed entsoe-py", "test_contract.py", "",
               ["signature errors: [] 0", "other errors: 0"]))
 

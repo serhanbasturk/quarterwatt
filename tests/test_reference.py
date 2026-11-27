@@ -20,6 +20,7 @@ pd.DataFrame({"Date": loc.tz_localize(None).strftime("%Y-%m-%d %H:%M:%S"), "P1":
     f"{raw}/LoadProfile_30IPs_2017.csv", index=False)
 with warnings.catch_warnings():
     warnings.simplefilter("error")
+    warnings.filterwarnings("ignore", message="The 'generic' unit for NumPy timedelta")   # pandas 2.3 with numpy >= 2.5: raised inside pd.Timedelta
     a = qw._parse_load_csv(f"{raw}/LoadProfile_20IPs_2016.csv")
     b = qw._parse_load_csv(f"{raw}/LoadProfile_30IPs_2017.csv")
 print("K3 2016 first:", a.timestamp.min(), "| last:", a.timestamp.max(), "| n per plant:", a.groupby("plant").size().tolist())

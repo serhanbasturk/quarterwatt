@@ -1,5 +1,5 @@
 # =============================================================================
-#  Quarterwatt  v1.2  –  European (+ Türkiye) electricity data lake
+#  Quarterwatt  v1.3  –  European (+ Türkiye) electricity data lake
 # =============================================================================
 #  Choose the countries with COUNTRIES = [...] in the CONFIG section
 #  (8 core countries, 26 further bidding zones, Türkiye). Processed one after another,
@@ -18,6 +18,9 @@
 #        output/Quarterwatt_<CODE>_1h.parquet     (hourly means + .csv)
 #        output/raw_combined/<dataset>.parquet (native resolution, all columns)
 #        output/manifest.json, output/quality_report.csv
+#  4. Research methods (profile cost, price shape, value of load shifting and
+#     of storage, with and without price knowledge) and build_research_panel():
+#     see the block RESEARCH METHODS near the end of this file.
 #
 #  Credentials are NEVER stored in this file. They are read from Colab
 #  Secrets (key symbol in the left Colab bar) or environment variables:
@@ -34,7 +37,7 @@ import sys
 
 # install missing packages automatically (Colab / fresh environments)
 for _pkg, _mod in [("entsoe-py", "entsoe"), ("pyarrow", "pyarrow"), ("holidays", "holidays"),
-                   ("openpyxl", "openpyxl"), ("eptr2", "eptr2")]:
+                   ("openpyxl", "openpyxl"), ("eptr2", "eptr2"), ("scipy", "scipy")]:
     try:
         __import__(_mod)
     except ImportError:
@@ -114,7 +117,12 @@ RESUME_HOURS = 20                    # restart after a disconnect: recent months
 # ENTSO-E has NO German imbalance prices after 2022-06-21.
 # Free registration: https://api-portal.netztransparenz.de -> create a client
 # -> paste Client-ID / Client-Secret here. Empty = module is skipped.
-CODE_VERSION = "1.2"
+CODE_VERSION = "1.3"
+
+
+def _blank(df):
+    """Table for display: missing values as empty text (works in every pandas version)."""
+    return df.map(lambda v: "" if pd.isna(v) else v)
 
 
 def _read_json(path):
@@ -2216,20 +2224,39 @@ def _apply_conversion(df, target, mask, month, rates, cur, label, log, day):
     return df
 
 
-HMMCP_CHANGE = pd.Timestamp("2022-05-10", tz="UTC")   # SDAC max 3000 -> 4000 (later 5000)
+# Harmonised clearing price limits of the single day-ahead coupling (SDAC), by
+# DELIVERY day (CET/CEST): (valid from, minimum, maximum) in EUR/MWh.
+#   2022-05-11: maximum 3000 -> 4000 (first trading session 10.05.2022; the
+#               announced rise to 5000 was cancelled on 13.09.2022)
+#   2026-05-29: minimum -500 -> -600 (first trading session 28.05.2026)
+# Add a line when the NEMO Committee announces a new limit.
+SDAC_PRICE_LIMITS = [("2015-01-01", -500.0, 3000.0),
+                     ("2022-05-11", -500.0, 4000.0),
+                     ("2026-05-29", -600.0, 4000.0)]
+
+
+def sdac_limits(index):
+    """(minimum, maximum) SDAC clearing price for every time stamp of a
+    time-zone aware index, as two float arrays."""
+    local = index.tz_convert("Europe/Berlin")
+    lo = np.full(len(local), SDAC_PRICE_LIMITS[0][1])
+    hi = np.full(len(local), SDAC_PRICE_LIMITS[0][2])
+    for start, mn, mx in SDAC_PRICE_LIMITS[1:]:
+        later = np.asarray(local >= pd.Timestamp(start, tz="Europe/Berlin"))
+        lo[later], hi[later] = mn, mx
+    return lo, hi
 
 
 def apply_price_bounds(df, log):
-    """Day-ahead prices outside the harmonised SDAC limits cannot exist
-    (min -500, max 3000 EUR/MWh until 10.05.2022, afterwards up to 5000)
-    -> data errors, set to NaN. Not for IE_SEM / TR (own market rules)."""
+    """Day-ahead prices outside the harmonised SDAC limits of their delivery
+    day cannot exist (see SDAC_PRICE_LIMITS) -> data errors, set to NaN.
+    Not for IE_SEM / TR (own market rules)."""
     if COUNTRY in ("IE_SEM", "TR"):
         return df
-    utc = df.index.tz_convert("UTC")
-    cap = np.where(utc < HMMCP_CHANGE, 3000.0, 5000.0)
+    floor, cap = sdac_limits(df.index)
     for col in [c for c in df.columns if c == "P_DA" or (c.startswith("P_DA_")
                 and c not in ("P_DA_TRY", "P_DA_USD") and "IE" not in c and "GB" not in c)]:
-        bad = (df[col] < -500) | (df[col] > cap)
+        bad = (df[col] < floor) | (df[col] > cap)
         n = int(bad.sum())
         if n:
             log.setdefault("price_bound_removed", []).append(
@@ -2364,6 +2391,39 @@ def harmonise_currency(df, log):
     return df.drop(columns=[c for c in df.columns if c.startswith("Cur_BalE_")])
 
 
+VRE_COLS = ("Gen_Solar", "Gen_Wind_Onshore", "Gen_Wind_Offshore")
+OFFSHORE_ZERO_MAX_SHARE = 0.02       # offshore counts as 0 before its first report only if the fleet was
+                                     # then below this share of load (first 90 days of reporting)
+
+
+def vre_parts(df):
+    """Solar, onshore and offshore wind of a zone table as they enter
+    VRE_Generation (None if the zone reports none of them):
+      * a column that is empty in the whole table is left out (the TSO has
+        the production type in its list but never reported it);
+      * offshore wind counts as 0 before its first report if the fleet was
+        still small when reporting began (first 90 days below
+        OFFSHORE_ZERO_MAX_SHARE of load): a new fleet, and a lower bound for
+        the months between commissioning and reporting. A series that starts
+        late with a large fleet stays missing before;
+      * every other missing value stays missing, also before the first report
+        of solar or onshore wind: these fleets existed before they were
+        reported, so the sum is unknown, not small.
+    VRE_Types_Reporting counts the types with a reported value in each interval."""
+    cols = [c for c in VRE_COLS if c in df.columns and df[c].notna().any()]
+    if not cols:
+        return None
+    parts = df[cols].copy()
+    off = "Gen_Wind_Offshore"
+    if off in cols and "Load_Actual" in df.columns:
+        first = parts[off].first_valid_index()
+        early = (df.index >= first) & (df.index < first + pd.Timedelta(days=90))
+        load = df.loc[early, "Load_Actual"].mean()
+        if load > 0 and parts.loc[early, off].mean() <= OFFSHORE_ZERO_MAX_SHARE * load:
+            parts.loc[parts.index < first, off] = 0.0
+    return parts
+
+
 def col_or_none(df, name):
     return df[name] if name in df.columns else None
 
@@ -2396,9 +2456,10 @@ def add_derived(df):
             df[out] = df[actual] - df[fc]
 
     # variable renewables, residual load
-    vre_cols = [c for c in ["Gen_Solar", "Gen_Wind_Onshore", "Gen_Wind_Offshore"] if c in df.columns]
-    if vre_cols and "Load_Actual" in df.columns:
-        vre = df[vre_cols].sum(axis=1, skipna=False)
+    parts = vre_parts(df)
+    if parts is not None and "Load_Actual" in df.columns:
+        vre = parts.sum(axis=1, skipna=False)
+        df["VRE_Types_Reporting"] = df[list(parts.columns)].notna().sum(axis=1).astype("Int8")
         df["VRE_Generation"] = vre
         df["Residual_Load"] = df["Load_Actual"] - vre
         df["VRE_Share_of_Load"] = vre / df["Load_Actual"]
@@ -2776,16 +2837,23 @@ OFFLINE = False      # True = rebuild tables from the raw files only (no downloa
 VERBOSE = True       # False = no per-zone quality table in the log (rebuild/finalize)
 
 
-def rebuild(countries=None):
+_REBUILD_RESUME = False
+
+
+def rebuild(countries=None, resume=False):
     """Re-assemble the output tables from the raw files WITHOUT downloading
-    (after a change of cleaning or currency rules). ~1-2 min per zone."""
-    global OFFLINE, VERBOSE
-    prev = (OFFLINE, VERBOSE)
-    OFFLINE, VERBOSE = True, False
+    (after a change of cleaning or currency rules). ~1-2 min per zone.
+    resume=True skips the zones already rebuilt with this code version within
+    the last RESUME_HOURS: use it to continue a long rebuild after a
+    disconnect, not after you changed a setting by hand (the code version is
+    then the same and the zones would be skipped)."""
+    global OFFLINE, VERBOSE, _REBUILD_RESUME
+    prev = (OFFLINE, VERBOSE, _REBUILD_RESUME)
+    OFFLINE, VERBOSE, _REBUILD_RESUME = True, False, bool(resume)
     try:
         run(countries)
     finally:
-        OFFLINE, VERBOSE = prev
+        OFFLINE, VERBOSE, _REBUILD_RESUME = prev
 
 
 def _run_state_path():
@@ -2799,9 +2867,13 @@ def _run_state():
         return {}
 
 
-def _mark_done(code):
+def _mark_done(code, rebuilt=False):
     st = _run_state()
-    st[code] = {"finished": pd.Timestamp.now(tz="UTC").isoformat(), "code_version": CODE_VERSION}
+    now = pd.Timestamp.now(tz="UTC").isoformat()
+    entry = dict(st.get(code) or {})
+    entry.update({"rebuilt": now, "rebuilt_code": CODE_VERSION} if rebuilt
+                 else {"finished": now, "code_version": CODE_VERSION})
+    st[code] = entry
     os.makedirs(os.path.dirname(_run_state_path()), exist_ok=True)
     tmp = _run_state_path() + ".tmp"
     with open(tmp, "w") as f:
@@ -2821,11 +2893,15 @@ def run(countries=None, force=False):
         raise ValueError(f"unknown country codes: {unknown}; known: {sorted(PROFILES)}")
     results = {}
     scrub_files()
-    state = {} if (force or OFFLINE) else _run_state()
+    state = {} if (force or (OFFLINE and not _REBUILD_RESUME)) else _run_state()
     now_utc = pd.Timestamp.now(tz="UTC")
-    done = [c for c in countries if c in state
-            and now_utc - pd.Timestamp(state[c]["finished"]) < pd.Timedelta(hours=RESUME_HOURS)]
-    if done:
+    key = "rebuilt" if OFFLINE else "finished"
+    done = [c for c in countries if key in (state.get(c) or {})
+            and (not OFFLINE or state[c].get("rebuilt_code") == CODE_VERSION)
+            and now_utc - pd.Timestamp(state[c][key]) < pd.Timedelta(hours=RESUME_HOURS)]
+    if done and OFFLINE:
+        print(f">>> already rebuilt with code {CODE_VERSION} in the last {RESUME_HOURS} h, skipped ({len(done)}): {' '.join(done)}")
+    elif done:
         print(f">>> already updated in the last {RESUME_HOURS} h, skipped ({len(done)}): {' '.join(done)}"
               f"\n    (run(force=True) processes them again)")
     todo = [c for c in countries if c not in done]
@@ -2842,6 +2918,8 @@ def run(countries=None, force=False):
             results[_c] = main()
             if not OFFLINE and results[_c] and results[_c][0] is not None and not FAILURES:
                 _mark_done(_c)                       # with failed months: retried at the next run()
+            elif OFFLINE and results[_c] and results[_c][0] is not None:
+                _mark_done(_c, rebuilt=True)
         except ApiBlocked as ex:                     # no point trying the other countries
             print(f"\n!! STOPPED: {ex}\n   Nothing was lost. Run api_check() for details; "
                   "re-run this batch once access works again.")
@@ -2893,7 +2971,7 @@ def status(countries=None):
                    gap_months=man.get("gap_months_remaining", 0))
         rows.append(row)
     df = pd.DataFrame(rows).set_index("code")
-    return df.fillna("")
+    return _blank(df)
 
 
 # =============================================================================
@@ -3052,6 +3130,22 @@ def _audit_zone(code):
                 f"{col}: only {share:.0%} of hours filled between {str(fv)[:10]} and {str(lv)[:10]}")
         elif share < 0.95:
             add("WARN", "coverage", f"{col}: {share:.1%} filled between {str(fv)[:10]} and {str(lv)[:10]}")
+    # derived columns: the renewables sum is only known where every reported type has a value
+    if "VRE_Generation" in df.columns and "Load_Actual" in df.columns:
+        load_ok = df["Load_Actual"].notna()
+        have = df["VRE_Generation"].notna() & load_ok
+        got = float(have.sum() / max(int(load_ok.sum()), 1))
+        info["VRE_coverage"] = round(got * 100, 1)
+        parts = vre_parts(df)
+        if got < 0.95 and parts is not None:
+            starts = {c: parts[c].first_valid_index() for c in parts.columns}
+            late = max(starts, key=starts.get)
+            since = np.asarray(df.index >= starts[late])
+            got_in = float(have[since].sum() / max(int(load_ok[since].sum()), 1))
+            add("INFO", "derived", f"VRE_Generation / Residual_Load known in {got:.0%} of the load hours "
+                                   f"({late} reported from {str(starts[late])[:10]}, {got_in:.0%} since then); "
+                                   f"for earlier years use wind_share / solar_share / VRE_share_lb of the panel")
+
     # stale series: price should reach (almost) today
     if "P_DA" in df.columns and df["P_DA"].last_valid_index() is not None:
         lag = (pd.Timestamp.now(tz="UTC") - df["P_DA"].last_valid_index().tz_convert("UTC")).days
@@ -3065,9 +3159,10 @@ def _audit_zone(code):
     # --- 3) plausibility of values -----------------------------------------
     if "P_DA" in df.columns:
         p = df["P_DA"]
-        bad = int(((p < -500) | (p > 5000)).sum())
+        floor, cap = sdac_limits(df.index) if code not in ("IE_SEM", "TR") else (-500.0, 5000.0)
+        bad = int(((p < floor) | (p > cap)).sum())
         if bad:
-            add("WARN", "range", f"P_DA outside [-500, 5000] EUR/MWh in {bad} hours "
+            add("WARN", "range", f"P_DA outside the price limits of the delivery day in {bad} hours "
                                  f"(min {p.min():.0f}, max {p.max():.0f})")
         run_ = _longest_run(p.round(2))
         if run_ > 72:
@@ -3310,7 +3405,7 @@ def audit(zones=None):
     show = [c for c in show if c in summ.columns]
     with pd.option_context("display.max_rows", 100, "display.width", 220, "display.max_columns", 20,
                            "display.max_colwidth", 200):
-        print(summ[show].fillna(""))
+        print(_blank(summ[show]))
         print("\nFINDINGS (FAIL / WARN):")
         w = issues[issues.level.isin(["FAIL", "WARN"])].sort_values(
             ["level", "zone"], key=lambda c: c.map(order) if c.name == "level" else c)
@@ -3370,10 +3465,33 @@ def _monthly(df, code, freq="M", p15=None):
     if "Load_Actual" in df.columns:
         out["Load_mean_MW"] = g["Load_Actual"].mean()
         out["Load_TWh"] = g["Load_Actual"].sum(min_count=1) / 1e6
-    if "VRE_Generation" in df.columns and "Load_Actual" in df.columns:
-        ok = df["VRE_Generation"].notna() & df["Load_Actual"].notna()
-        out["VRE_share"] = (df["VRE_Generation"].where(ok).groupby(m).sum()
-                            / df["Load_Actual"].where(ok).groupby(m).sum())
+    if "Load_Actual" in df.columns:
+        out["Load_hours"] = g["Load_Actual"].count()
+        load = df["Load_Actual"]
+        parts = vre_parts(df)
+
+        def share(gen):                       # energy ratio over the hours in which both are known
+            ok = gen.notna() & load.notna()
+            return gen.where(ok).groupby(m).sum(min_count=1) / load.where(ok).groupby(m).sum(min_count=1)
+
+        if "VRE_Generation" in df.columns:
+            out["VRE_share"] = share(df["VRE_Generation"])
+            out["VRE_hours"] = (df["VRE_Generation"].notna() & load.notna()).groupby(m).sum()
+        if parts is not None:
+            if "Gen_Solar" in parts:
+                out["solar_share"] = share(parts["Gen_Solar"])
+                out["solar_hours"] = (parts["Gen_Solar"].notna() & load.notna()).groupby(m).sum()
+            wind = [c for c in parts.columns if c.startswith("Gen_Wind")]
+            if "Gen_Wind_Onshore" in wind:
+                w = parts[wind].sum(axis=1, skipna=False)
+                out["wind_share"] = share(w)
+                out["wind_hours"] = (w.notna() & load.notna()).groupby(m).sum()
+            # lower bound: what is reported in that hour, without any assumption. It jumps when a
+            # type starts to report; it is complete where VRE_types_min = VRE_types_zone.
+            raw = df[list(parts.columns)]
+            out["VRE_share_lb"] = share(raw.sum(axis=1, min_count=1))
+            out["VRE_types_min"] = raw.notna().sum(axis=1).where(load.notna()).groupby(m).min()
+            out["VRE_types_zone"] = parts.shape[1]
     for col, name in [("CO2_Intensity_LCA_AR5_g_per_kWh", "CO2_LCA"),
                       ("CO2_Intensity_approx_g_per_kWh", "CO2_direct")]:
         if col in df.columns:
@@ -3423,7 +3541,9 @@ COLUMN_DOCS = [  # (prefix or exact name, meaning, unit)  - first match wins
     ("Gen_", "Actual generation of that production type", "MW"),
     ("Solar_Forecast", "Solar forecast", "MW"),
     ("Wind_", "Wind forecast or forecast error", "MW"),
-    ("VRE_Generation", "Solar + wind generation", "MW"),
+    ("VRE_Generation", "Solar + wind generation (offshore = 0 before its first report; empty while solar or "
+                       "onshore wind is not reported)", "MW"),
+    ("VRE_Types_Reporting", "Number of the zone's solar / wind types with a reported value in that interval", "count"),
     ("VRE_Share_of_Load", "VRE generation / load", "share"),
     ("Residual_Load", "Load minus solar and wind", "MW"),
     ("Net_Import_Physical", "Physical imports minus exports over all reporting borders", "MW"),
@@ -3614,6 +3734,7 @@ def build_panel(zones=None):
         h.insert(1, "zone", code)
         hourly.append(h)
         zinfo.append({"zone": code, "name": P["name"], "tz": TZ,
+                      "price_zone": str(P["zone"](pd.Timestamp.now(tz=TZ))),
                       "folder": f"data/zones/{zone_folder_name(code)}",
                       "first": str(df.index.min())[:10], "last": str(df.index.max())[:10],
                       "price_from": str(df["P_DA"].first_valid_index())[:10] if "P_DA" in df else "",
@@ -3658,10 +3779,12 @@ def build_panel(zones=None):
     return panel, mon
 
 
-def finalize(rebuild_zones=None):
+def finalize(rebuild_zones=None, research=False, resume=False):
     """One cell for everything after a code change:
     exchange rates -> offline rebuild of `rebuild_zones` (no downloads) ->
-    audit -> combined panel (only if the audit has no FAIL)."""
+    audit -> combined panel (only if the audit has no FAIL) ->
+    with research=True also the research panel (build_research_panel).
+    resume=True continues an interrupted rebuild (see rebuild)."""
     scrub_files()
     if rebuild_zones:
         print("=" * 78 + "\n1) exchange rates")
@@ -3669,7 +3792,7 @@ def finalize(rebuild_zones=None):
             print("!! stopped: exchange rates missing, nothing was changed. Try again later.")
             return None
         print("=" * 78 + f"\n2) rebuild {list(rebuild_zones)} (no downloads)")
-        rebuild(rebuild_zones)
+        rebuild(rebuild_zones, resume=resume)
     print("=" * 78 + "\n3) audit")
     summary, issues = audit()
     n_fail = int((issues.level == "FAIL").sum())
@@ -3690,6 +3813,9 @@ def finalize(rebuild_zones=None):
     with open(os.path.join(panel_dir(), "VERSION.json"), "w") as f:
         json.dump(version, f, indent=1)
     res = summary["result"].value_counts().to_dict()
+    if research:
+        print("=" * 78 + "\n5) research panel")
+        build_research_panel()
     print("=" * 78 + f"\nDONE  data version {version['data_version']} (code {CODE_VERSION})  zones: {res}"
           f"  | panel rows: {len(panel):,}")
     return summary, issues, monthly
@@ -3733,8 +3859,8 @@ Last update of this file: {pd.Timestamp.now():%Y-%m-%d %H:%M}
 | `code/` | `quarterwatt.py` (all logic) and the Colab notebook |
 | `data/zones/<CODE>_<Country>/raw/` | raw month files per data set (data lake, never edited) |
 | `data/zones/<CODE>_<Country>/output/` | `Quarterwatt_<CODE>_1h.parquet/.csv`, `_15min.parquet`, `manifest.json`, quality and gap reports |
-| `data/panel/` | **start here**: `panel_core_1h.parquet` (all zones, hourly), `panel_monthly.csv`, `panel_yearly.csv`, `zones.csv`, `data_dictionary.csv` (meaning, unit, licence of every column), `VERSION.json` (data version) |
-| `data/reference/` | static reference data: BDEW standard load profiles, 50 German SME load profiles (Braeuer et al. 2020, CC BY 4.0), German levies 2015-2026 |
+| `data/panel/` | **start here**: `panel_core_1h.parquet` (all zones, hourly), `panel_monthly.csv`, `panel_yearly.csv`, `zones.csv`, `data_dictionary.csv` (meaning, unit, licence of every column), `VERSION.json` (data version); `research_yearly.csv`, `research_monthly.csv` (price shape, profile cost, value of load shifting and storage per zone; columns in `research_dictionary.csv`) |
+| `data/reference/` | static reference data: BDEW standard load profiles, 50 German SME load profiles (Braeuer et al. 2020, CC BY 4.0), German levies 2015-2026, market rules (`institutions.csv`) |
 | `audit/` | data checks: `audit_summary.csv` (PASS/WARN/FAIL per zone), `audit_issues.csv` |
 | `fx_rates/` | exchange rates used to convert local-currency prices to EUR |
 | `website/` | website exports (later) |
@@ -4027,6 +4153,9 @@ def update_reference(force=False):
     # only where a source was found - extend before using them
     lev.to_csv(os.path.join(ref, "tariffs", "DE_levies.csv"), index=False)
     print(f"   DE levies: {len(lev)} rows -> data/reference/tariffs/DE_levies.csv")
+    inst = pd.DataFrame(INSTITUTIONS, columns=["scope", "variable", "value", "valid_from", "note", "source", "status"])
+    inst.to_csv(os.path.join(ref, "institutions.csv"), index=False)
+    print(f"   market rules: {len(inst)} rows -> data/reference/institutions.csv")
     # 2) BDEW standard load profiles
     path = os.path.join(lp, "bdew_slp.parquet")
     if force or not os.path.exists(path):
@@ -4069,14 +4198,806 @@ def update_reference(force=False):
 
 
 def load_reference(name):
-    """'levies' | 'slp' | 'braeuer' -> DataFrame."""
+    """'levies' | 'slp' | 'braeuer' | 'institutions' -> DataFrame."""
     ref = reference_dir()
     files = {"levies": ("tariffs", "DE_levies.csv"), "slp": ("load_profiles", "bdew_slp.parquet"),
-             "braeuer": ("load_profiles", "braeuer2020.parquet")}
+             "braeuer": ("load_profiles", "braeuer2020.parquet"), "institutions": ("institutions.csv",)}
     path = os.path.join(ref, *files[name])
+    if name == "institutions":
+        return pd.read_csv(path, dtype=str).fillna("")
     if path.endswith(".csv"):
         return pd.read_csv(path, parse_dates=["valid_from", "valid_to"])
     return pd.read_parquet(path)
+
+
+
+# =============================================================================
+#  RESEARCH METHODS
+#  Shared definitions for the analyses built on the data lake. They follow one
+#  chain: what the price signal offers (step 0), what a technical constraint
+#  leaves (step 1) and what survives realistic information (step 2), for two
+#  ways of moving electricity in time: shifting load and storing energy.
+#  The functions in this block are pure: they take series and return numbers,
+#  they neither download nor write. build_research_panel() applies them to
+#  every zone of the lake.
+# =============================================================================
+RESEARCH_PARAMS = {
+    "shift_share": 0.10,       # share of each interval's load that can be moved within the day
+    "shift_cap": 1.5,          # load may not exceed cap x mean load of the day
+    "storage_hours": 2.0,      # energy capacity per MW of power (MWh/MW)
+    "storage_rte": 0.88,       # round-trip efficiency (AC to AC)
+    "storage_cycles": 1.0,     # full cycles per day at most
+    "min_coverage": 0.90,      # monthly / yearly values are left empty below this share of valid days
+    "day_coverage": 0.83,      # a day counts if this share of its intervals has a price (20 of 24 hours)
+}
+PRICE_WINDOWS = {"night": (0, 6), "morning": (6, 10), "midday": (11, 15), "evening": (18, 21)}   # local clock hours [from, to)
+REFERENCE_PROFILES = {"single_shift": (8, 17), "two_shift": (6, 22), "night_shift": (22, 6)}      # Mon-Fri, public holidays off
+RESEARCH_PRICE_ONLY = {"IT_SUD": ("IT", "P_DA_IT_SUD"), "IT_SICI": ("IT", "P_DA_IT_SICI")}        # price series stored in another zone's table
+RESEARCH_REFRESH_DAYS = 70     # days at the end of the cached daily table that are recomputed
+METHODS_VERSION = "1"          # raise when a definition in this block changes: the cache is then rebuilt
+
+
+def _step_hours(index):
+    """Length of one interval in hours (most frequent difference of the index)."""
+    if len(index) < 2:
+        return 1.0
+    d = np.asarray((index[1:] - index[:-1]).total_seconds())
+    vals, counts = np.unique(d[d > 0], return_counts=True)
+    return float(vals[counts.argmax()]) / 3600 if len(vals) else 1.0
+
+
+def _regular(series):
+    """Series on a gap-free grid from the first to the last local midnight."""
+    s = series[~series.index.duplicated()].sort_index()
+    step = pd.Timedelta(hours=_step_hours(s.index))
+    tz = s.index.tz
+    first = s.index[0].tz_localize(None).normalize().tz_localize(tz)
+    last = (s.index[-1].tz_localize(None).normalize() + pd.Timedelta(days=1)).tz_localize(tz)
+    return s.reindex(pd.date_range(first, last, freq=step, inclusive="left"))
+
+
+def _slots(series):
+    """True where the day matrix of `series` holds an interval of the day (not padding)."""
+    return ~np.isnan(day_matrix(pd.Series(1.0, index=_regular(series).index))[1])
+
+
+def day_matrix(series):
+    """Time-zone aware series -> (days, M): one row per local calendar day, the
+    intervals of the day in time order, padded with NaN (days with a clock
+    change are one hour shorter or longer). `days` are naive dates."""
+    s = _regular(series)
+    day = s.index.tz_localize(None).normalize()
+    code, days = pd.factorize(day)
+    pos = pd.Series(code).groupby(code).cumcount().to_numpy()
+    M = np.full((len(days), int(pos.max()) + 1), np.nan)
+    M[code, pos] = s.to_numpy(dtype=float)
+    return pd.DatetimeIndex(days), M
+
+
+def lagged_price(price, days=7):
+    """The price of the same local clock time `days` days earlier, on the index
+    of `price`: the information of a planner who expects last week's (days=7)
+    or yesterday's (days=1) price pattern. Uses clock time, not a time shift,
+    so the daily pattern stays aligned across clock changes. Two details: the
+    hour that the earlier day skipped (clock set forward) is taken from the
+    interval before it, and the hour that the earlier day had twice (clock set
+    back) enters as the mean of both. Real gaps stay empty."""
+    reg = _regular(price)
+    rl = reg.index.tz_localize(None)
+    src = reg.groupby([rl.normalize(), np.asarray(rl.hour * 60 + rl.minute)]).mean()
+    loc = price.index.tz_localize(None)
+    slot = np.asarray(loc.hour * 60 + loc.minute)
+    day = loc.normalize() - pd.Timedelta(days=days)
+    want = pd.MultiIndex.from_arrays([day, slot])
+    out = pd.Series(src.reindex(want).to_numpy(), index=price.index, name=price.name)
+    skipped = np.asarray(~want.isin(src.index)) & np.asarray(day.isin(rl.normalize().unique()))
+    if skipped.any():                                   # that clock time did not exist on the earlier day
+        filled = out.ffill(limit=max(int(round(1 / _step_hours(price.index))), 1))
+        out[skipped] = filled[skipped]
+    return out
+
+
+def profile_cost(load, price):
+    """Cost of a load profile at the day-ahead price, and why it differs from
+    the average price. Returns a dict:
+      lwaec     load-weighted average price  sum(L p) / sum(L)       EUR/MWh
+      baseload  time-weighted average price over the same intervals  EUR/MWh
+      pcf       profile cost factor = lwaec / baseload (1 = flat profile)
+      premium   lwaec - baseload                                     EUR/MWh
+      corr, cv_load, cv_price   with the identity
+                pcf - 1 = corr(L, p) x CV(L) x CV(p)
+      intervals, coverage       intervals used, and their share of all time stamps
+                                of the two series (low if the two do not
+                                share one grid, e.g. hourly load, 15-min price)
+    Only intervals in which both load and price are known are used."""
+    load, price = load.align(price, join="outer")
+    ok = load.notna() & price.notna()
+    L, p = load[ok].to_numpy(dtype=float), price[ok].to_numpy(dtype=float)
+    res = dict.fromkeys(["lwaec", "baseload", "pcf", "premium", "corr", "cv_load", "cv_price"], np.nan)
+    res.update(intervals=int(ok.sum()), coverage=float(ok.mean()) if len(ok) else 0.0)
+    if not len(L) or L.sum() <= 0:
+        return res
+    base, lw = p.mean(), (L * p).sum() / L.sum()
+    res.update(lwaec=lw, baseload=base, premium=lw - base, cv_load=L.std() / L.mean())
+    if base > 0:
+        res.update(pcf=lw / base, cv_price=p.std() / base)
+    if L.std() > 0 and p.std() > 0:
+        res["corr"] = float(np.corrcoef(L, p)[0, 1])
+    return res
+
+
+def reference_profile(index, kind="single_shift", holiday=None):
+    """Stylised working-time profile (1 = running, 0 = off) on a time-zone
+    aware index, the same in every zone and year:
+      baseload      always on
+      single_shift  Mon-Fri 08:00-17:00
+      two_shift     Mon-Fri 06:00-22:00
+      night_shift   nights that start Mon-Fri, 22:00-06:00
+    `holiday` (optional, aligned with the index, true on public holidays)
+    turns those days into non-working days. With a 0/1 profile the profile
+    cost factor is the mean price of the working window relative to the mean
+    price of all hours."""
+    idx = index
+    if kind == "baseload":
+        return pd.Series(1.0, index=idx)
+    start, end = REFERENCE_PROFILES[kind]
+    loc = idx.tz_localize(None)
+    day, hour = loc.normalize(), np.asarray(loc.hour)
+    off = (np.zeros(len(idx), dtype=bool) if holiday is None
+           else pd.Series(np.asarray(holiday)).astype("float").fillna(0).to_numpy() > 0)
+    today = (np.asarray(loc.day_of_week) < 5) & ~off
+    if start < end:
+        on = today & (hour >= start) & (hour < end)
+    else:                                               # over midnight: the morning belongs to yesterday's shift
+        yday = day - pd.Timedelta(days=1)
+        hol_day = pd.Series(off, index=day).groupby(level=0).max()
+        yesterday = (np.asarray(yday.day_of_week) < 5) & ~hol_day.reindex(yday, fill_value=False).to_numpy(dtype=bool)
+        on = (today & (hour >= start)) | (yesterday & (hour < end))
+    return pd.Series(on.astype(float), index=idx)
+
+
+def price_shape(price):
+    """Daily description of the day-ahead price, one row per local day:
+      p_mean, p_min, p_max, p_std   EUR/MWh over the intervals of the day
+      intervals, expected           intervals with a price / of the day
+      p_sum, p_sq, p_chk            sum of the prices, of their squares (to build
+                                    means and variances of longer periods) and a
+                                    position-weighted sum (check value)
+      spread                        max - min at the resolution of the series
+      spread_h                      max - min of the hourly mean prices (hours with
+                                    a missing quarter are left out)
+      neg_hours                     hours with a price below zero
+      p_night, p_morning, p_midday, p_evening   mean of the hourly prices in the
+                                    windows of PRICE_WINDOWS (local clock)
+      rank_d1, rank_d7              Spearman rank correlation of the 24 hourly
+                                    prices with those of the day / the week before
+                                    (how well yesterday's cheap hours predict today's)
+    spread, spread_h and the windows are empty on days with too few prices
+    (RESEARCH_PARAMS["day_coverage"])."""
+    dt = _step_hours(price.index)
+    days, M = day_matrix(price)
+    n = (~np.isnan(M)).sum(axis=1)
+    reg = _regular(price)
+    expected = pd.Series(1, index=reg.index.tz_localize(None).normalize()).groupby(level=0).sum().reindex(days).to_numpy()
+    enough = n >= RESEARCH_PARAMS["day_coverage"] * expected
+    out = pd.DataFrame(index=days)
+    out.index.name = "date"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)            # days without any price
+        out["p_mean"], out["p_min"], out["p_max"] = np.nanmean(M, axis=1), np.nanmin(M, axis=1), np.nanmax(M, axis=1)
+        out["p_std"] = np.nanstd(M, axis=1)
+    out["intervals"], out["expected"] = n, expected
+    out["p_sum"], out["p_sq"] = np.nansum(M, axis=1), np.nansum(M * M, axis=1)
+    out["p_chk"] = np.nansum(M * np.arange(1, M.shape[1] + 1), axis=1)      # order-sensitive checksum (cache check)
+    out["spread"] = np.where(enough, out["p_max"] - out["p_min"], np.nan)
+    out["neg_hours"] = np.where(n > 0, (M < 0).sum(axis=1) * dt, np.nan)
+    loc = reg.index.tz_localize(None)
+    hp = reg.groupby([loc.normalize(), loc.hour]).mean().unstack().reindex(index=days, columns=range(24))
+    H = hp.to_numpy()
+    full_h = (~np.isnan(H)).sum(axis=1) >= RESEARCH_PARAMS["day_coverage"] * 24
+    hd, HM = day_matrix(hourly_blocks(reg))                      # true hours (the repeated hour stays two hours)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        out["spread_h"] = np.where(enough, np.nanmax(HM, axis=1) - np.nanmin(HM, axis=1), np.nan)
+        for name, (a, b) in PRICE_WINDOWS.items():
+            out[f"p_{name}"] = np.where(full_h, np.nanmean(H[:, a:b], axis=1), np.nan)
+    grid = pd.date_range(days.min(), days.max(), freq="D")
+    G = hp.reindex(grid).to_numpy()
+    for k in (1, 7):
+        r = np.full(len(grid), np.nan)
+        if len(grid) > k:
+            A, B = G[k:].copy(), G[:-k].copy()
+            both = ~np.isnan(A) & ~np.isnan(B)
+            A[~both], B[~both] = np.nan, np.nan
+            ra, rb = pd.DataFrame(A).rank(axis=1).to_numpy(), pd.DataFrame(B).rank(axis=1).to_numpy()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                ra, rb = ra - np.nanmean(ra, axis=1, keepdims=True), rb - np.nanmean(rb, axis=1, keepdims=True)
+                den = np.sqrt(np.nansum(ra * ra, axis=1) * np.nansum(rb * rb, axis=1))
+                rho = np.where(den > 0, np.nansum(ra * rb, axis=1) / np.where(den > 0, den, 1), np.nan)
+            r[k:] = np.where(both.sum(axis=1) >= 20, rho, np.nan)
+        out[f"rank_d{k}"] = pd.Series(r, index=grid).reindex(days).to_numpy()
+    return out
+
+
+def shift_value(load, price, share=None, cap=None, plan=None, by_day=False):
+    """Value of moving load within the day (energy-flexible production).
+    Each day the plant may move `share` of every interval's load to other
+    intervals of the same day; the load may not exceed `cap` x the day's mean
+    load; the day's energy is unchanged:
+        min  sum_t plan_t x_t
+        s.t. sum_t x_t = sum_t L_t,   (1 - share) L_t <= x_t <= max(cap x mean(L), (1 - share) L_t)
+    The plan is made with the prices `plan` (default: the day-ahead prices
+    themselves, which are published before the day begins) and paid at
+    `price`. The problem is a continuous knapsack and is solved exactly
+    (cheapest interval first; intervals with the same plan price are filled
+    evenly, so the result does not depend on their order).
+    Returns a dict: cost_base, cost_flex (EUR for a load in MW), energy (MWh),
+    saving (EUR/MWh consumed), saving_share (of cost_base), days.
+    by_day=True returns these per local day instead (cost_base, cost_flex,
+    energy; empty on days with too few prices)."""
+    share = RESEARCH_PARAMS["shift_share"] if share is None else share
+    cap = RESEARCH_PARAMS["shift_cap"] if cap is None else cap
+    if not (0 <= share <= 1) or cap < 1:
+        raise ValueError("shift_value needs 0 <= share <= 1 and cap >= 1 (with cap < 1 the day's energy would not fit)")
+    dt = _step_hours(price.index)
+    days, Pe = day_matrix(price)
+    Lm = day_matrix(load.reindex(price.index))[1]
+    Pp = Pe if plan is None else day_matrix(plan.reindex(price.index))[1]
+    slots = _slots(price)
+    valid = ~np.isnan(Pe) & ~np.isnan(Pp) & ~np.isnan(Lm)
+    L = np.where(valid, Lm, 0.0)
+    pe, pp = np.where(valid, Pe, 0.0), np.where(valid, Pp, np.inf)
+    n = valid.sum(axis=1, keepdims=True)
+    mean = L.sum(axis=1, keepdims=True) / np.clip(n, 1, None)
+    lo = (1 - share) * L
+    room = np.where(valid, np.maximum(cap * mean, lo) - lo, 0.0)
+    order = np.argsort(pp, axis=1, kind="stable")
+    room_s = np.take_along_axis(room, order, axis=1)
+    p_s = np.take_along_axis(pp, order, axis=1)
+    # intervals with the same plan price form one group that is filled evenly (pro rata of the room):
+    # the result does not depend on the order of equal prices
+    cols = np.arange(p_s.shape[1])[None, :]
+    new = np.ones_like(p_s, dtype=bool)
+    new[:, 1:] = p_s[:, 1:] != p_s[:, :-1]
+    start = np.maximum.accumulate(np.where(new, cols, 0), axis=1)
+    last = np.ones_like(new)
+    last[:, :-1] = new[:, 1:]
+    end = np.minimum.accumulate(np.where(last, cols, p_s.shape[1] - 1)[:, ::-1], axis=1)[:, ::-1]
+    cum = np.cumsum(room_s, axis=1)
+    before = np.take_along_axis(cum, start, axis=1) - np.take_along_axis(room_s, start, axis=1)
+    group = np.take_along_axis(cum, end, axis=1) - before
+    fill = np.clip(share * L.sum(axis=1, keepdims=True) - before, 0, group)
+    alloc_s = np.where(group > 0, fill * room_s / np.where(group > 0, group, 1), 0.0)
+    alloc = np.zeros_like(alloc_s)
+    np.put_along_axis(alloc, order, alloc_s, axis=1)
+    x = lo + alloc
+    good = n[:, 0] >= RESEARCH_PARAMS["day_coverage"] * slots.sum(axis=1)
+    daily = pd.DataFrame({"cost_base": (L * pe).sum(axis=1) * dt, "cost_flex": (x * pe).sum(axis=1) * dt,
+                          "energy": L.sum(axis=1) * dt}, index=days)
+    daily[~good] = np.nan
+    daily.index.name = "date"
+    if by_day:
+        return daily
+    tot = daily.sum()
+    e, c0 = tot["energy"], tot["cost_base"]
+    return {"cost_base": c0, "cost_flex": tot["cost_flex"], "energy": e,
+            "saving": (c0 - tot["cost_flex"]) / e if e > 0 else np.nan,
+            "saving_share": (c0 - tot["cost_flex"]) / c0 if c0 > 0 else np.nan, "days": int(good.sum())}
+
+
+_STORAGE_LP = {}
+
+
+def _storage_matrices(n, dt, hours, rte, cycles):
+    key = (n, dt, hours, rte, cycles)
+    if key not in _STORAGE_LP:
+        eta = np.sqrt(rte)
+        T = np.tril(np.ones((n, n)))
+        soc = dt * np.hstack([eta * T, -T / eta])                 # state of charge after each interval
+        both = np.hstack([np.eye(n), np.eye(n)])                  # charging + discharging share the converter
+        thr = np.hstack([np.zeros(n), np.full(n, dt / eta)])[None, :]
+        A_ub = np.vstack([soc[:-1], -soc[:-1], both, thr])
+        b_ub = np.concatenate([np.full(n - 1, hours), np.zeros(n - 1), np.ones(n), [cycles * hours]])
+        _STORAGE_LP[key] = (A_ub, b_ub, soc[-1:], np.zeros(1))
+    return _STORAGE_LP[key]
+
+
+def storage_dispatch(plan, dt=1.0, hours=None, rte=None, cycles=None):
+    """Optimal charging and discharging of a 1 MW store for ONE day of prices
+    (array, time order): returns (charge, discharge) in MW per interval.
+        max  sum_t (d_t - c_t) plan_t dt
+        s.t. 0 <= soc_t <= hours,  soc_t = soc_{t-1} + (sqrt(rte) c_t - d_t / sqrt(rte)) dt,
+             soc_0 = soc_end = 0,  c_t + d_t <= 1,  c_t, d_t >= 0,
+             energy taken from the store <= cycles x hours
+    A linear program (HiGHS). c_t + d_t <= 1 keeps the converter within 1 MW;
+    the model has no fees, no degradation cost and no grid charges. Among
+    intervals with exactly the same price the earlier one is treated as
+    cheaper, so the schedule is unique."""
+    from scipy.optimize import linprog
+    hours = RESEARCH_PARAMS["storage_hours"] if hours is None else hours
+    rte = RESEARCH_PARAMS["storage_rte"] if rte is None else rte
+    cycles = RESEARCH_PARAMS["storage_cycles"] if cycles is None else cycles
+    p = np.asarray(plan, dtype=float)
+    n = len(p)
+    p = p + 1e-7 * np.arange(n)       # equal plan prices: the earlier interval counts as cheaper (unique, reproducible)
+    A_ub, b_ub, A_eq, b_eq = _storage_matrices(n, float(dt), float(hours), float(rte), float(cycles))
+    res = linprog(np.concatenate([p, -p]) * dt, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq,
+                  bounds=(0, 1), method="highs")
+    if res.status != 0:
+        raise RuntimeError(f"storage dispatch not solved: {res.message}")
+    return res.x[:n], res.x[n:]
+
+
+def storage_value(price, hours=None, rte=None, cycles=None, plan=None, by_day=False):
+    """Day-ahead arbitrage value of a 1 MW store, each day optimised on its
+    own (see storage_dispatch). The dispatch is planned with `plan` (default:
+    the day-ahead prices themselves) and paid at `price`. Days with a missing
+    price or plan value are left out. A plan that is constant within each
+    hour (hourly information on a 15-minute grid) gives a schedule that is
+    constant within each hour.
+    Returns a dict: revenue (EUR per MW and day, mean), revenue_year (kEUR per
+    MW and year = mean x 365 / 1000), cycles (mean full cycles per day), days.
+    by_day=True returns revenue and cycles per local day instead.
+    This is a ceiling for one market and one day at a time, not a revenue
+    forecast."""
+    hours = RESEARCH_PARAMS["storage_hours"] if hours is None else hours
+    rte = RESEARCH_PARAMS["storage_rte"] if rte is None else rte
+    dt = _step_hours(price.index)
+    days, Pe = day_matrix(price)
+    Pp = Pe if plan is None else day_matrix(plan.reindex(price.index))[1]
+    slots = _slots(price)
+    k = max(int(round(1 / dt)), 1)                                # intervals per hour
+    rev, cyc = np.full(len(days), np.nan), np.full(len(days), np.nan)
+    for i in range(len(days)):
+        m = slots[i]
+        pe, pp = Pe[i, m], Pp[i, m]
+        if not len(pe) or np.isnan(pe).any() or np.isnan(pp).any():
+            continue
+        blocks = pp.reshape(-1, k) if k > 1 and len(pp) % k == 0 else None
+        if blocks is not None and (blocks == blocks[:, :1]).all():   # hourly prices on a finer grid: solve per hour
+            c, d = storage_dispatch(blocks[:, 0], dt * k, hours, rte, cycles)
+            c, d = np.repeat(c, k), np.repeat(d, k)
+        else:
+            c, d = storage_dispatch(pp, dt, hours, rte, cycles)
+        rev[i] = float(((d - c) * pe).sum() * dt)
+        cyc[i] = float(d.sum() * dt / np.sqrt(rte) / hours)
+    daily = pd.DataFrame({"revenue": rev, "cycles": cyc}, index=days)
+    daily.index.name = "date"
+    if by_day:
+        return daily
+    ok = daily["revenue"].notna()
+    return {"revenue": float(daily["revenue"].mean()) if ok.any() else np.nan,
+            "revenue_year": float(daily["revenue"].mean() * 365 / 1000) if ok.any() else np.nan,
+            "cycles": float(daily["cycles"].mean()) if ok.any() else np.nan, "days": int(ok.sum())}
+
+
+def hourly_blocks(price):
+    """The series with every value replaced by the mean of its hour (UTC hour,
+    safe across clock changes): the price an hourly product would have had.
+    Used to measure what the 15-minute day-ahead resolution adds. An hour with
+    a missing value has no block price."""
+    g = price.groupby(price.index.tz_convert("UTC").floor("h"))
+    return g.transform("mean").where(g.transform("count") == g.transform("size"))
+
+
+def capture_ratio(realised, theoretical):
+    """Share of a theoretical value that is realised (the common measure along
+    the chain signal -> constraint -> information). Empty where the
+    theoretical value is not positive."""
+    r, t = np.asarray(realised, dtype=float), np.asarray(theoretical, dtype=float)
+    out = np.where(t > 0, r / np.where(t > 0, t, 1), np.nan)
+    return float(out) if out.ndim == 0 else out
+
+
+def _json_or_empty(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def provenance(**extra):
+    """What a result was built with: code version, data version and build time
+    of the lake, library versions, the parameters of the research methods.
+    Store it next to every table or figure that goes into a paper."""
+    ver = _json_or_empty(os.path.join(panel_dir(), "VERSION.json"))
+    info = {"quarterwatt_code": CODE_VERSION, "methods_version": METHODS_VERSION,
+            "data_version": ver.get("data_version", ""), "data_built": ver.get("built", ""),
+            "created": pd.Timestamp.now(tz="Europe/Berlin").isoformat(timespec="minutes"),
+            "python": sys.version.split()[0], "pandas": pd.__version__, "numpy": np.__version__,
+            "parameters": dict(RESEARCH_PARAMS), "price_windows": {k: list(v) for k, v in PRICE_WINDOWS.items()},
+            "reference_profiles": {k: list(v) for k, v in REFERENCE_PROFILES.items()}}
+    info.update(extra)
+    return info
+
+
+def write_provenance(folder, name="PROVENANCE.json", **extra):
+    """Writes provenance() into `folder` and returns the path."""
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, name)
+    with open(path, "w") as f:
+        json.dump(provenance(**extra), f, indent=1, default=str)
+    return path
+
+
+# --------------------------------------------------------------------------- #
+#  research panel: the methods applied to every zone
+# --------------------------------------------------------------------------- #
+def _research_daily(price, load=None, holiday=None, progress=None):
+    """All daily quantities of one zone from its 15-min (or hourly) day-ahead
+    price, its system load and its public holidays (both optional)."""
+    par = RESEARCH_PARAMS
+    price = _regular(price.astype(float))
+    out = price_shape(price)
+    days = out.index
+    hol = None if holiday is None else holiday.reindex(price.index)
+
+    def per_day(series):
+        return pd.Series(np.nansum(day_matrix(series)[1], axis=1), index=days)
+
+    known = price.notna()
+    for kind in REFERENCE_PROFILES:
+        prof = reference_profile(price.index, kind, hol).where(known)
+        out[f"c_{kind}"], out[f"e_{kind}"] = per_day(prof * price), per_day(prof)
+    if load is not None and load.notna().any():
+        L = load.reindex(price.index).astype(float)
+        ok = (L.notna() & known).astype(float)
+        Lp, pk = L.where(ok > 0), price.where(ok > 0)
+        for name, ser in [("s_n", ok), ("s_L", Lp), ("s_p", pk), ("s_LL", Lp * Lp), ("s_pp", pk * pk), ("s_Lp", Lp * pk)]:
+            out[name] = per_day(ser)
+    lag = {k: lagged_price(price, k) for k in (1, 7)}
+    hourly = hourly_blocks(price)
+    flat = pd.Series(1.0, index=price.index)
+    base = shift_value(flat, price, by_day=True)
+    out["fx_energy"] = base["energy"]
+    out["fx_da"] = base["cost_base"] - base["cost_flex"]
+    for name, plan in [("fx_d1", lag[1]), ("fx_d7", lag[7])]:
+        d = shift_value(flat, price, plan=plan, by_day=True)
+        same = (d["energy"] - base["energy"]).abs() < 1e-9          # the plan covers every priced interval of the day
+        out[name] = (d["cost_base"] - d["cost_flex"]).where(same)
+    d = shift_value(flat, hourly, by_day=True)
+    out["fx_da_h"] = (d["cost_base"] - d["cost_flex"]).where((d["energy"] - base["energy"]).abs() < 1e-9)
+    if progress:
+        progress("storage")
+    out["st_da"] = storage_value(price, by_day=True)["revenue"]
+    out["st_d7"] = storage_value(price, plan=lag[7], by_day=True)["revenue"]
+    qh = ((price - hourly).abs() > 1e-9) & known                   # quarter-hour prices that differ within the hour
+    qh_day = np.nansum(day_matrix(qh.astype(float))[1], axis=1) > 0
+    out["qh"] = qh_day.astype(int)                                 # 1 = day with 15-minute prices
+    out["st_da_h"] = out["st_da"]
+    if qh_day.any():
+        sub = hourly[np.isin(price.index.tz_localize(None).normalize(), days[qh_day])]
+        out.loc[qh_day, "st_da_h"] = storage_value(sub, by_day=True)["revenue"].reindex(days[qh_day]).to_numpy()
+    out["valid"] = (out["intervals"] >= par["day_coverage"] * out["expected"]).astype(int)
+    return out
+
+
+RESEARCH_DOCS = [  # (column, meaning, unit, step of the chain)
+    ("days", "Calendar days of the period inside the zone's price range", "days", ""),
+    ("days_valid", "Days with enough prices (see day_coverage)", "days", ""),
+    ("coverage", "days_valid / days; values are empty below min_coverage", "share", ""),
+    ("complete", "1 if the whole period lies inside the zone's price range (0 = partial, e.g. the running year)", "0/1", ""),
+    ("p_mean", "Time-weighted mean day-ahead price", "EUR/MWh", "0 signal"),
+    ("p_cv", "Standard deviation of the price / mean price (relative volatility)", "ratio", "0 signal"),
+    ("spread", "Mean daily max - min, at the resolution of the market (15 min since 10/2025)", "EUR/MWh", "0 signal"),
+    ("spread_h", "Mean daily max - min of the hourly mean prices", "EUR/MWh", "0 signal"),
+    ("neg_hours", "Hours with a price below zero (quarter-hours count as 0.25)", "hours", "0 signal"),
+    ("ratio_night", "Mean price 00-06 / mean price", "ratio", "0 signal"),
+    ("ratio_morning", "Mean price 06-10 / mean price", "ratio", "0 signal"),
+    ("ratio_midday", "Mean price 11-15 / mean price", "ratio", "0 signal"),
+    ("ratio_evening", "Mean price 18-21 / mean price", "ratio", "0 signal"),
+    ("rank_d1", "Mean Spearman rank correlation of the hourly prices with the day before", "-1..1", "2 information"),
+    ("rank_d7", "Mean Spearman rank correlation of the hourly prices with the same weekday a week before", "-1..1", "2 information"),
+    ("pcf_single_shift", "Profile cost factor of a Mon-Fri 08-17 profile (mean price in the window / mean price)", "ratio", "0 signal"),
+    ("pcf_two_shift", "Profile cost factor of a Mon-Fri 06-22 profile", "ratio", "0 signal"),
+    ("pcf_night_shift", "Profile cost factor of a Mon-Fri 22-06 profile", "ratio", "0 signal"),
+    ("pcf_load", "Profile cost factor of the zone's system load", "ratio", "0 signal"),
+    ("corr_load", "Correlation of system load and price", "-1..1", "0 signal"),
+    ("cv_load", "Standard deviation of system load / mean load", "ratio", "0 signal"),
+    ("flex_value", "Saving of a flat profile that plans with the day-ahead prices (shift_share, shift_cap)", "EUR/MWh consumed", "1 constraint"),
+    ("flex_value_d1", "The same, planned with the prices of the day before", "EUR/MWh consumed", "2 information"),
+    ("flex_value_d7", "The same, planned with the prices of the week before", "EUR/MWh consumed", "2 information"),
+    ("flex_capture_d1", "flex_value_d1 / flex_value on the same days", "share", "2 information"),
+    ("flex_capture_d7", "flex_value_d7 / flex_value on the same days", "share", "2 information"),
+    ("flex_qh_gain", "flex_value minus the value with hourly mean prices (days with 15-min prices only)", "EUR/MWh consumed", "0 signal"),
+    ("storage_value", "Day-ahead arbitrage ceiling of a store (storage_hours, storage_rte, storage_cycles), planned with the day-ahead prices", "kEUR/MW/year", "1 constraint"),
+    ("storage_value_d7", "The same, dispatch planned with the prices of the week before", "kEUR/MW/year", "2 information"),
+    ("storage_capture_d7", "storage_value_d7 / storage_value on the same days", "share", "2 information"),
+    ("storage_qh_gain", "storage_value / value with hourly mean prices - 1 (days with 15-min prices only)", "share", "0 signal"),
+    ("qh_days", "Complete days with 15-minute prices behind flex_qh_gain and storage_qh_gain", "days", ""),
+    ("storage_days", "Days behind storage_value (the storage model needs every price of the day)", "days", ""),
+    ("cap_", "regelleistung.net capacity price of that product, mean of the blocks (x 8.76 = kEUR/MW/year if every block were sold)", "EUR/MW/h", "0 signal"),
+]
+
+
+def _research_aggregate(daily, freq, first, last):
+    """Daily table of one zone -> one row per month ('M') or year ('Y')."""
+    par = RESEARCH_PARAMS
+    v = daily[daily["valid"] == 1]
+    gv = v.groupby(v.index.to_period(freq))
+    out = pd.DataFrame(index=pd.period_range(first, last, freq=freq))
+    span = pd.DataFrame({"a": [max(p.start_time, first) for p in out.index],
+                         "b": [min(p.end_time.normalize(), last) for p in out.index]}, index=out.index)
+    out["days"] = (span["b"] - span["a"]).dt.days + 1
+    out["days_valid"] = gv.size().reindex(out.index).fillna(0).astype(int)
+    out["coverage"] = out["days_valid"] / out["days"]
+    out["complete"] = [int(p.start_time >= first and p.end_time.normalize() <= last) for p in out.index]
+    s = gv.sum(min_count=1).reindex(out.index)
+    mean = gv.mean().reindex(out.index)
+    out["p_mean"] = s["p_sum"] / s["intervals"]
+    var = s["p_sq"] / s["intervals"] - out["p_mean"] ** 2
+    out["p_cv"] = np.sqrt(var.clip(lower=0)) / out["p_mean"].where(out["p_mean"] > 0)
+    out["spread"], out["spread_h"] = mean["spread"], mean["spread_h"]
+    out["neg_hours"] = s["neg_hours"]
+    for name in PRICE_WINDOWS:
+        ok = v[f"p_{name}"].notna()
+        num = v[f"p_{name}"][ok].groupby(v.index[ok].to_period(freq)).mean()
+        den = v["p_mean"][ok].groupby(v.index[ok].to_period(freq)).mean()
+        out[f"ratio_{name}"] = (num / den.where(den > 0)).reindex(out.index)
+    out["rank_d1"], out["rank_d7"] = mean["rank_d1"], mean["rank_d7"]
+    for kind in REFERENCE_PROFILES:
+        out[f"pcf_{kind}"] = (s[f"c_{kind}"] / s[f"e_{kind}"].where(s[f"e_{kind}"] > 0)) / out["p_mean"].where(out["p_mean"] > 0)
+    if "s_n" in daily.columns:
+        n = s["s_n"].where(s["s_n"] > 0)
+        mL, mp = s["s_L"] / n, s["s_p"] / n
+        cov = s["s_Lp"] / n - mL * mp
+        sL, sp = np.sqrt((s["s_LL"] / n - mL ** 2).clip(lower=0)), np.sqrt((s["s_pp"] / n - mp ** 2).clip(lower=0))
+        out["pcf_load"] = (s["s_Lp"] / s["s_L"].where(s["s_L"] > 0)) / mp.where(mp > 0)
+        out["corr_load"] = cov / (sL * sp).where((sL * sp) > 0)
+        out["cv_load"] = sL / mL.where(mL > 0)
+
+    def total(col, like=None):
+        ok = v[col].notna() if like is None else (v[col].notna() & v[like].notna())
+        return v[col][ok].groupby(v.index[ok].to_period(freq)).sum(min_count=1).reindex(out.index)
+
+    out["flex_value"] = total("fx_da") / total("fx_energy", "fx_da")
+    for k in (1, 7):
+        c = f"fx_d{k}"
+        out[f"flex_value_d{k}"] = total(c) / total("fx_energy", c)
+        out[f"flex_capture_d{k}"] = capture_ratio(total(c), total("fx_da", c))
+    vq = v[(v["qh"] == 1) & (v["intervals"] == v["expected"]) & v["st_da"].notna() & v["st_da_h"].notna()
+           & v["fx_da"].notna() & v["fx_da_h"].notna()]              # complete days with 15-minute prices
+    if len(vq):
+        gq = vq.groupby(vq.index.to_period(freq)).sum(min_count=1).reindex(out.index)
+        out["flex_qh_gain"] = (gq["fx_da"] - gq["fx_da_h"]) / gq["fx_energy"]
+        out["storage_qh_gain"] = gq["st_da"] / gq["st_da_h"].where(gq["st_da_h"] > 0) - 1
+        out["qh_days"] = vq.groupby(vq.index.to_period(freq)).size().reindex(out.index).fillna(0).astype(int)
+    else:
+        out["flex_qh_gain"], out["storage_qh_gain"], out["qh_days"] = np.nan, np.nan, 0
+
+    def per_year(col, like=None):
+        ok = v[col].notna() if like is None else (v[col].notna() & v[like].notna())
+        return v[col][ok].groupby(v.index[ok].to_period(freq)).mean().reindex(out.index) * 365 / 1000
+
+    out["storage_days"] = v["st_da"].notna().groupby(v.index.to_period(freq)).sum().reindex(out.index).fillna(0).astype(int)
+    out["storage_value"] = per_year("st_da")
+    out["storage_value_d7"] = per_year("st_d7")
+    out["storage_capture_d7"] = capture_ratio(per_year("st_d7"), per_year("st_da", "st_d7"))
+    cols = [c for c in out.columns if c not in ("days", "days_valid", "coverage", "complete", "qh_days", "storage_days")]
+    out.loc[out["coverage"] < par["min_coverage"], cols] = np.nan
+    return out.replace([np.inf, -np.inf], np.nan)
+
+
+def _reserve_prices(code, freq):
+    """Mean harmonised capacity price per period from the zone's regelleistung
+    tables (Germany), columns cap_<product>_<direction> in EUR/MW/h."""
+    folder = os.path.join(zone_location(code)[0], "output", "raw_combined")
+    frames = []
+    for f in sorted(glob.glob(os.path.join(folder, "RL_*.parquet"))):
+        d = pd.read_parquet(f)
+        cols = [c for c in d.columns if c.startswith("RL_CapPrice_")]
+        if cols:
+            g = d[cols].groupby(d.index.tz_localize(None).to_period(freq)).mean()
+            frames.append(g.rename(columns=lambda c: "cap_" + c[len("RL_CapPrice_"):]))
+    return pd.concat(frames, axis=1) if frames else None
+
+
+@_keeps_zone
+def build_research_panel(zones=None, force=False):
+    """Applies the research methods to every downloaded zone and writes, into
+    data/panel/:
+      research_daily.parquet    one row per zone and local day (building blocks)
+      research_monthly.csv, research_yearly.csv   indicators per zone and period,
+                                with coverage, merged with the shares and loads
+                                of panel_monthly / panel_yearly (run finalize first)
+      research_dictionary.csv   meaning, unit and step of the chain per column
+      RESEARCH_PROVENANCE.json  code, data and method versions, parameters
+    Nothing is downloaded. The first run takes several minutes per ten zones
+    (one optimisation per day and zone for the storage value) and saves after
+    every zone, so it can simply be started again after a disconnect. Later
+    runs reuse the daily table and recompute only the last
+    RESEARCH_REFRESH_DAYS days, unless the stored days no longer match the
+    data. `zones` limits the recomputation to these zones (and the price-only
+    zones stored in their tables); the others keep their stored values.
+    force=True recomputes the chosen zones completely. After a change of
+    RESEARCH_PARAMS every zone is recomputed, whatever `zones` says.
+    Returns (yearly, monthly)."""
+    import pyarrow.parquet as pq
+    out_dir = panel_dir()
+    os.makedirs(out_dir, exist_ok=True)
+    cache_file = os.path.join(out_dir, "research_daily.parquet")
+    stamp_file = os.path.join(out_dir, "research_daily.stamp.json")
+    stamp = {"methods_version": METHODS_VERSION, "parameters": dict(RESEARCH_PARAMS),
+             "price_windows": {k: list(v) for k, v in PRICE_WINDOWS.items()},
+             "reference_profiles": {k: list(v) for k, v in REFERENCE_PROFILES.items()}}
+    todo = [(z, z, "P_DA") for z in ALL_ZONES] + [(z, src, col) for z, (src, col) in RESEARCH_PRICE_ONLY.items()]
+    chosen = {z for z, _, _ in todo}
+    if zones:                                                    # with the price-only zones stored in their tables
+        chosen = set(zones) | {z for z, (src, _) in RESEARCH_PRICE_ONLY.items() if src in zones}
+    store = {}                                                   # zone -> daily table
+    if os.path.exists(cache_file):
+        if _json_or_empty(stamp_file) == stamp:
+            c = pd.read_parquet(cache_file)
+            store = {z: g.drop(columns="zone").set_index("date") for z, g in c.groupby("zone", observed=True)}
+            del c
+        else:
+            chosen = {z for z, _, _ in todo}
+            print("   method parameters changed -> the daily table is rebuilt for every zone")
+
+    def save():
+        parts = []
+        for z, d in store.items():
+            d = d.reset_index()
+            d.insert(0, "zone", z)
+            parts.append(d)
+        pd.concat(parts, ignore_index=True).to_parquet(cache_file, index=False)
+        with open(stamp_file, "w") as fh:
+            json.dump(stamp, fh, indent=1)
+
+    def unchanged(c, price, load, hol):
+        """Do the stored days still describe the data? (sums, an order-sensitive
+        checksum, the working hours of the calendar, the load)"""
+        need = ["p_sum", "p_chk", "e_single_shift", "qh"] + (["s_L", "s_Lp"] if load is not None else [])
+        if any(k not in c.columns for k in need):
+            return False
+        dd_, M_ = day_matrix(price)
+
+        def day(series):
+            return pd.Series(np.nansum(day_matrix(series)[1], axis=1), index=dd_).reindex(c.index).to_numpy()
+
+        def close(now, col, tol):
+            return np.allclose(now, c[col].to_numpy(dtype=float), rtol=1e-9, atol=tol, equal_nan=True)
+
+        ok = close(pd.Series(np.nansum(M_, axis=1), index=dd_).reindex(c.index).to_numpy(), "p_sum", 1e-6)
+        ok = ok and close(pd.Series(np.nansum(M_ * np.arange(1, M_.shape[1] + 1), axis=1), index=dd_).reindex(c.index).to_numpy(), "p_chk", 1e-4)
+        ok = ok and close(day(reference_profile(price.index, "single_shift", hol).where(price.notna())), "e_single_shift", 1e-9)
+        if ok and load is not None:
+            both = load.where(price.notna())
+            ok = close(day(both), "s_L", 1e-3) and close(day(both * price), "s_Lp", 1e-1)
+        return bool(ok)
+
+    monthly, yearly, done = [], [], []
+    for zone, src, col in todo:
+        own = zone == src
+        stored = store.get(zone)
+        if zone not in chosen:                                   # not asked for: keep what is stored
+            if stored is None or not len(stored):
+                continue
+            new, first, last = stored, stored.index.min(), stored.index.max()
+        else:
+            configure(src)
+            path = _zone_file(src)
+            if path is None:
+                continue
+            f15 = path.replace("_1h.parquet", "_15min.parquet")
+            f = f15 if os.path.exists(f15) and col in pq.read_schema(f15).names else path
+            names = pq.read_schema(f).names
+            if col not in names:
+                continue
+            df = pd.read_parquet(f, columns=[c for c in [col, "Load_Actual", "Is_Public_Holiday"] if c in names])
+            price = df[col].astype(float)
+            if not price.notna().any():
+                continue
+            price = _regular(price.loc[price.first_valid_index():price.last_valid_index()])
+            first = price.index[0].tz_localize(None).normalize()
+            last = price.index[-1].tz_localize(None).normalize()
+            load = df["Load_Actual"].astype(float).reindex(price.index) if own and "Load_Actual" in df.columns else None
+            if load is not None and not load.notna().any():
+                load = None
+            hol = df["Is_Public_Holiday"].reindex(price.index) if "Is_Public_Holiday" in df.columns else None
+            del df
+            keep = None
+            if stored is not None and len(stored) and not force:
+                c = stored[stored.index < last - pd.Timedelta(days=RESEARCH_REFRESH_DAYS)]
+                if len(c) > 30 and c.index.min() == first:
+                    if unchanged(c, price, load, hol):
+                        keep = c
+                    else:
+                        print(f"   {zone}: stored days differ from the data -> recomputed completely")
+            t0 = time.time()
+            part = price
+            if keep is not None:                                 # recompute the tail; one month of lead-in for the lags
+                part = price.loc[(keep.index.max() - pd.Timedelta(days=30)).tz_localize(price.index.tz):]
+            print(f"   {zone} ...", end="\r")
+            new = _research_daily(part, None if load is None else load.reindex(part.index),
+                                  None if hol is None else hol.reindex(part.index))
+            if keep is not None:
+                new = pd.concat([keep, new[new.index > keep.index.max()]])
+            new = new[(new.index >= first) & (new.index <= last)]
+            store[zone] = new
+            save()                                               # after every zone: a disconnect loses one zone at most
+            print(f"   {zone}: {len(new):,} days, {int(new['valid'].sum()):,} valid ({time.time() - t0:.0f} s)" + " " * 20)
+        res = None if not own else {fr: _reserve_prices(src, fr) for fr in ("M", "Y")}
+        for fr, bucket in (("M", monthly), ("Y", yearly)):
+            agg = _research_aggregate(new, fr, first, last)
+            if res and res[fr] is not None:
+                agg = agg.join(res[fr])
+            agg.index = agg.index.astype(str)
+            agg.index.name = "month" if fr == "M" else "year"
+            agg = agg.reset_index()
+            agg.insert(0, "zone", zone)
+            agg.insert(1, "price_only", int(not own))
+            bucket.append(agg)
+        done.append(zone)
+    if not done:
+        print("nothing downloaded yet")
+        return None, None
+    store = {z: store[z] for z in done}                          # zones that no longer exist leave the table
+    save()
+    extra = ["Load_TWh", "Load_hours", "solar_share", "wind_share", "VRE_share", "VRE_share_lb", "VRE_types_min",
+             "VRE_types_zone", "VRE_hours", "solar_hours", "wind_hours", "Net_Import_TWh", "Temp_mean_C", "CO2_LCA_mean", "P_Imbalance_mean",
+             "Imb_minus_DA_abs_mean"]
+    tables = {}
+    for fr, bucket, key in (("M", monthly, "month"), ("Y", yearly, "year")):
+        t = pd.concat(bucket, ignore_index=True)
+        t[key] = t[key].astype(str)
+        src_file = os.path.join(out_dir, "panel_monthly.csv" if fr == "M" else "panel_yearly.csv")
+        if os.path.exists(src_file):
+            p = pd.read_csv(src_file, dtype={key: str})
+            t = t.merge(p[["zone", key] + [c for c in extra if c in p.columns]], on=["zone", key], how="left")
+            for c, hrs in [("VRE_share", "VRE_hours"), ("solar_share", "solar_hours"), ("wind_share", "wind_hours")]:
+                if c in t.columns and hrs in t.columns and "Load_hours" in t.columns:   # a share from too few hours is no share of the period
+                    t.loc[t[hrs] < RESEARCH_PARAMS["min_coverage"] * t["Load_hours"], c] = np.nan
+        elif fr == "Y":
+            print("   note: panel_yearly.csv not found -> shares and loads not merged (run qw.finalize() first)")
+        t.round(5).to_csv(os.path.join(out_dir, "research_monthly.csv" if fr == "M" else "research_yearly.csv"), index=False)
+        tables[fr] = t
+    doc = []
+    for c in tables["Y"].columns:
+        hit = next((r for r in RESEARCH_DOCS if c == r[0] or (r[0].endswith("_") and c.startswith(r[0]))), None)
+        if hit:
+            doc.append({"column": c, "description": hit[1], "unit": hit[2], "step": hit[3]})
+        elif c not in ("zone", "year", "price_only"):
+            doc.append({"column": c, "description": "column of panel_yearly.csv (see handbook § 7)", "unit": "",
+                        "step": "explanatory"})
+    pd.DataFrame(doc).to_csv(os.path.join(out_dir, "research_dictionary.csv"), index=False)
+    write_provenance(out_dir, "RESEARCH_PROVENANCE.json", zones=done, rows_yearly=int(len(tables["Y"])),
+                     rows_monthly=int(len(tables["M"])))
+    print(f"research panel: {len(done)} zones | yearly {len(tables['Y']):,} rows, monthly {len(tables['M']):,} rows "
+          f"| {tables['Y'].shape[1]} columns\n>>> {out_dir}")
+    return tables["Y"], tables["M"]
+
+# --------------------------------------------------------------------------- #
+#  market rules that the analyses need (reference table institutions.csv)
+# --------------------------------------------------------------------------- #
+# (scope, variable, value, valid from, note, source, status)
+# status "verified": checked against the source named; "reported": taken from
+# secondary material and not yet checked - verify before citing.
+INSTITUTIONS = [
+    ("SDAC", "day_ahead_max_price_EUR_MWh", "3000", "2015-01-01", "", "NEMO Committee / power exchanges", "verified"),
+    ("SDAC", "day_ahead_max_price_EUR_MWh", "4000", "2022-05-11",
+     "delivery day; first trading session 10.05.2022; the rise to 5000 announced for 20.09.2022 was cancelled on 13.09.2022",
+     "https://www.epexspot.com/en/news/harmonised-maximum-clearing-price-sdac-be-set-4000-eurmwh-10th-may-2022", "verified"),
+    ("SDAC", "day_ahead_min_price_EUR_MWh", "-500", "2015-01-01", "", "NEMO Committee / power exchanges", "verified"),
+    ("SDAC", "day_ahead_min_price_EUR_MWh", "-600", "2026-05-29",
+     "delivery day; first trading session 28.05.2026; triggered by the prices for 26.04. and 01.05.2026",
+     "https://www.ote-cr.cz/en/about-ote/ote-news/harmonised-minimum-clearing-price-for-sdac-to-be-set-to-600-eur-mwh-starting-from-the-28th-may-2026-trading-date", "verified"),
+    ("SDAC", "day_ahead_market_time_unit_min", "15", "2025-10-01", "delivery day; 60 minutes before", "NEMO Committee", "verified"),
+    ("DE AT LU", "bidding_zone", "DE-LU and AT separate", "2018-10-01", "one common zone DE-AT-LU before", "ENTSO-E / SMARD", "verified"),
+    ("DE", "fcr_capacity_auction", "daily, six 4-hour products", "2020-07-01", "", "regelleistung.net", "verified"),
+    ("DE", "afrr_mfrr_capacity_price_unit", "EUR/MW/h", "2021-12-01",
+     "EUR/MW per 4-hour product before; seen in the published result files", "regelleistung.net", "verified"),
+    ("BE", "imbalance_price_datasets", "ods134 (ods047 before)", "2024-05-22", "Elia changed the imbalance price data sets", "Elia Open Data", "verified"),
+    ("RO", "imbalance_pricing", "single price", "2021-02-01", "dual pricing before: the surplus price is close to zero", "seen in the ENTSO-E data", "verified"),
+    ("DE", "afrr_energy_platform_PICASSO", "joined", "2022-06-22", "", "German TSOs", "reported"),
+    ("DE", "mfrr_energy_platform_MARI", "joined", "2022-10-05", "", "German TSOs", "reported"),
+    ("IT", "negative_day_ahead_prices", "possible", "2025-01-01", "market reform TIDE; Quarterwatt's IT price is IT_NORD", "GME", "reported"),
+    ("IT_SUD IT_CALA IT_SICI", "first_negative_day_ahead_price", "-0.01 EUR/MWh", "2026-10-14", "", "trade press", "reported"),
+    ("TR", "day_ahead_min_price_TRY_MWh", "0", "", "", "EPIAS", "reported"),
+    ("TR", "day_ahead_max_price_TRY_MWh", "4500", "2026-04-04", "delivery day", "EPIAS / EPDK", "reported"),
+]
 
 
 if __name__ == "__main__":
