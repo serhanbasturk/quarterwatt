@@ -9,6 +9,6 @@ version: "1.3"
 doi: "10.5281/zenodo.24054659"
 repository-code: "https://github.com/serhanbasturk/quarterwatt"
 url: "https://quarterwatt.com"
-date-released: "2026-11-27"
+date-released: "2026-11-28"
 license: MIT
 keywords: [electricity markets, ENTSO-E, day-ahead prices, balancing, data pipeline, energy economics]

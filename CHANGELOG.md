@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3 (2026-11-27)
+## 1.3 (2026-11-28)
 
 After the update run `qw.finalize(qw.COUNTRIES, research=True)` once: every zone is rebuilt from its raw files (no downloads), then audit, panel and research panel.
 

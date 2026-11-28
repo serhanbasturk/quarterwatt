@@ -4103,7 +4103,7 @@ def verify_storage(sample=1500, full=False, zones=None):
     guarded("layout", "", layout)
 
     # ---------------- raw files and zone tables ----------------
-    all_raw, recent_raw, zone_stats = [], [], {}
+    all_raw, recent_raw, zone_stats, absent = [], [], {}, []
     recent_from = f"{pd.Timestamp.now() - pd.DateOffset(months=3):%Y-%m}"
     g = globals()
 
@@ -4119,7 +4119,7 @@ def verify_storage(sample=1500, full=False, zones=None):
             g.update(saved)
         folder, prefix = zone_location(code)
         if not os.path.isdir(folder):
-            add("raw", "FAIL", code, "zone folder missing (never downloaded?)")
+            absent.append(code)
             return
         for e in listing(folder):
             if e not in ZONE_ENTRIES:
@@ -4189,7 +4189,7 @@ def verify_storage(sample=1500, full=False, zones=None):
             add("tables", "FAIL", code, "a zone table is damaged (not a complete Parquet file)")
             return
         cols = pq.read_schema(f1).names
-        h = pd.read_parquet(f1, columns=[c for c in ["P_DA"] if c in cols])
+        h = pd.read_parquet(f1, columns=[c for c in PANEL_CORE_COLS if c in cols])
         n15 = pq.read_metadata(f15).num_rows
         if not (h.index.is_unique and h.index.is_monotonic_increasing):
             add("tables", "FAIL", code, "hourly table: time stamps not unique or not in order")
@@ -4204,9 +4204,10 @@ def verify_storage(sample=1500, full=False, zones=None):
             if age > 5:
                 add("tables", "WARN", code, f"day-ahead price ends {age} days ago ({str(last)[:10]}) -> run()")
             # the panel stores float32: the zone prices are compared at that precision
-            zone_stats[code].update(p_count=int(h["P_DA"].count()), rows=len(h),
-                                    p_sum=float(h["P_DA"].astype("float32").astype("float64").sum()),
-                                    last=str(last)[:10])
+            h32 = h.astype("float32").astype("float64")
+            zone_stats[code].update(p_count=int(h["P_DA"].count()), rows=len(h), last=str(last)[:10],
+                                    cols={c: (int(h32[c].count()), float(h32[c].sum())) for c in h32.columns})
+            del h32
             m = h["P_DA"].groupby(h.index.tz_localize(None).year).mean()
             zone_stats[code]["yearly"] = m.to_dict()
         else:
@@ -4225,10 +4226,14 @@ def verify_storage(sample=1500, full=False, zones=None):
         print(f"\r   raw files and tables: {code} ...            ", end="")
         guarded("raw", code, lambda: raw_zone(code))
     print("\r" + " " * 60 + "\r", end="")
+    if absent:
+        add("raw", "INFO", "", f"zones not downloaded (not checked): {' '.join(absent)}")
+    if not zone_stats:
+        add("raw", "FAIL", "", "no zone has been downloaded yet -> run()")
 
     # ---------------- readability of raw files ----------------
     def readable():
-        rng = np.random.default_rng(0)
+        rng = np.random.default_rng(int(pd.Timestamp.now().strftime("%Y%m%d")))   # another sample every day
         pool = sorted(set(all_raw) - set(recent_raw))
         pick = list(rng.choice(pool, size=min(int(sample), len(pool)), replace=False)) if pool and sample else []
         deep = sorted(set(recent_raw)) + pick
@@ -4265,11 +4270,14 @@ def verify_storage(sample=1500, full=False, zones=None):
         notpass = {z: r for z, r in (ver.get("zones") or {}).items() if r != "PASS" and z in zones}
         if notpass:
             add("panel", "WARN", "", f"zones not PASS at the last audit: {notpass}")
-        p = pd.read_parquet(os.path.join(pdir, "panel_core_1h.parquet"), columns=["zone", "P_DA"])
+        p = pd.read_parquet(os.path.join(pdir, "panel_core_1h.parquet"))
         if ver.get("panel_rows") != len(p):
             add("panel", "FAIL", "", f"VERSION.json says {ver.get('panel_rows'):,} rows, the panel has {len(p):,}")
-        p["P_DA"] = p["P_DA"].astype("float64")
-        gp = p.groupby("zone", observed=True)["P_DA"].agg(["size", "count", "sum"])
+        gp = p.groupby("zone", observed=True).size()
+        pcols = [c for c in p.columns if c in PANEL_CORE_COLS]
+        stat = {c: p[c].astype("float64").groupby(p["zone"], observed=True).agg(["count", "sum"]) for c in pcols}
+        del p
+        n_col = 0
         yr = pd.read_csv(os.path.join(pdir, "panel_yearly.csv"))
         ycol = next((c for c in ("year", "period") if c in yr.columns), None)
         for code in zones:
@@ -4279,10 +4287,18 @@ def verify_storage(sample=1500, full=False, zones=None):
             if code not in gp.index:
                 add("panel", "FAIL", code, "zone table exists but the zone is not in the panel -> finalize()")
                 continue
-            r = gp.loc[code]
-            if int(r["size"]) != zs["rows"] or int(r["count"]) != zs["p_count"] or not np.isclose(r["sum"], zs["p_sum"], rtol=1e-9, atol=1e-6):
-                add("panel", "FAIL", code, f"panel differs from the zone table (rows {int(r['size']):,} / {zs['rows']:,}, "
-                    f"prices {int(r['count']):,} / {zs['p_count']:,}) -> finalize()")
+            wrong = [] if int(gp.loc[code]) == zs["rows"] else ["number of rows"]
+            for c, (cnt, tot) in zs["cols"].items():                 # every column of the panel, value for value in sum
+                if c not in stat:
+                    wrong.append(f"{c} (not in the panel)")
+                    continue
+                n_col += 1
+                r = stat[c].loc[code]
+                if int(r["count"]) != cnt or not np.isclose(r["sum"], tot, rtol=1e-10, atol=1e-6):
+                    wrong.append(c)
+            if wrong:
+                add("panel", "FAIL", code, f"panel differs from the zone table in: {', '.join(wrong[:6])}"
+                    f"{' ...' if len(wrong) > 6 else ''} -> finalize()")
             if ycol and "P_DA_mean" in yr.columns:
                 y = yr[yr["zone"] == code].set_index(ycol)["P_DA_mean"]
                 diff = [(int(k), round(float(v), 4), round(float(y.get(int(k), np.nan)), 4)) for k, v in zs["yearly"].items()
@@ -4292,6 +4308,7 @@ def verify_storage(sample=1500, full=False, zones=None):
         extra = sorted(set(gp.index) - set(ALL_ZONES))
         if extra:
             add("panel", "WARN", "", f"zones in the panel the code does not know: {extra}")
+        add("panel", "INFO", "", f"{n_col:,} columns of {len(zones) - len(absent)} zones compared with the zone tables (number of values and their sum)")
     guarded("panel", "", panel)
 
     # ---------------- research panel ----------------
@@ -4329,6 +4346,21 @@ def verify_storage(sample=1500, full=False, zones=None):
             newest = y[y["zone"] == code]["year"].max()
             if newest < int(zone_stats[code]["last"][:4]):
                 add("research", "WARN", code, f"research results end {newest}, the data {zone_stats[code]['last']} -> build_research_panel()")
+        for child, (src, col) in RESEARCH_PRICE_ONLY.items():          # price-only zones: the neighbour price column of the parent
+            if src not in want or child not in set(y["zone"]):
+                continue
+            folder, prefix = zone_location(src)
+            f15 = os.path.join(folder, "output", f"{prefix}_15min.parquet")
+            if col not in pq.read_schema(f15).names:
+                continue
+            p15 = pd.read_parquet(f15, columns=[col])[col]
+            m = p15.groupby(p15.index.tz_localize(None).year).mean()
+            t = y[(y["zone"] == child) & (y["coverage"] == 1)].set_index("year")["p_mean"]
+            diff = [(int(k), round(float(m.get(k, np.nan)), 3), round(float(v), 3)) for k, v in t.items()
+                    if not np.isclose(m.get(k, np.nan), v, rtol=1e-4, atol=1e-3)]
+            n_cmp += len(t)
+            if diff:
+                add("research", "FAIL", child, f"yearly mean price differs from {col} of {src} (year, table, research): {diff[:3]}")
         add("research", "INFO", "", f"{n_cmp} zone-years recomputed from the 15-min tables")
     guarded("research", "", research)
 
@@ -4346,7 +4378,7 @@ def verify_storage(sample=1500, full=False, zones=None):
         vals = [v for v in (ENTSOE_API_KEY, NTP_CLIENT_ID, NTP_CLIENT_SECRET, EPIAS_USERNAME, EPIAS_PASSWORD)
                 if isinstance(v, str) and len(v) >= 8]
         text_ext = (".json", ".csv", ".md", ".txt", ".py", ".rejected", ".ipynb", ".html", ".yml", ".yaml", ".log")
-        files, n_txt, hits = [], 0, []
+        files, n_txt, n_big, hits = [], 0, 0, []
         for d, _, fs in os.walk(root):
             if os.path.basename(d) == "__pycache__":
                 continue
@@ -4357,6 +4389,8 @@ def verify_storage(sample=1500, full=False, zones=None):
                 except OSError:
                     continue
                 files.append((rel(p), size))
+                if f.endswith(text_ext) and size >= 20e6:
+                    n_big += 1                                # data tables as text (hourly CSV copies)
                 if f.endswith(text_ext) and 0 < size < 20e6 and "braeuer2020_raw" not in d:
                     n_txt += 1
                     try:
@@ -4368,7 +4402,8 @@ def verify_storage(sample=1500, full=False, zones=None):
                         hits.append(rel(p))
         for p in hits:
             add("secrets", "FAIL", "", f"an API key or password stands in {p} -> scrub_files(), then check by hand")
-        add("secrets", "INFO", "", f"{n_txt:,} text files searched for {len(vals)} loaded secret value(s) and for keys in web addresses")
+        add("secrets", "INFO", "", f"{n_txt:,} text files searched for {len(vals)} loaded secret value(s) and for keys in web addresses"
+            + (f"; {n_big} data tables over 20 MB not searched" if n_big else ""))
         os.makedirs(os.path.join(root, "audit"), exist_ok=True)
         man = pd.DataFrame(files, columns=["path", "bytes"]).sort_values("path")
         man = man[~man["path"].isin([os.path.join("audit", "storage_manifest.csv"), os.path.join("audit", "storage_check.csv")])]
@@ -4401,7 +4436,9 @@ def verify_storage(sample=1500, full=False, zones=None):
     for _, r in res[res["level"] == "INFO"].iterrows():
         print(f"   {r['check']:9s} {r['detail']}")
     n_f, n_w = int((res["level"] == "FAIL").sum()), int((res["level"] == "WARN").sum())
-    print("\n>>> " + ("STORAGE OK: nothing missing, nothing damaged, nothing left over." if not n_f and not n_w else
+    scope = ("every raw file checked" if full else
+             f"raw files read: the last three months and {int(sample):,} at random of {len(all_raw):,}; full=True checks all")
+    print("\n>>> " + (f"STORAGE OK: nothing missing, nothing left over, nothing damaged ({scope})." if not n_f and not n_w else
                       f"{n_f} FAIL, {n_w} WARN -> see FINDINGS (full list: audit/storage_check.csv)"))
     return res
 

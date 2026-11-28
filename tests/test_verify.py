@@ -65,7 +65,12 @@ for stray in [f"{QW}/data/zones/BE_Belgium/output/old_export.csv", f"{QW}/data/p
 shutil.rmtree(f"{QW}/data/zones/XX_Nowhere"); shutil.rmtree(f"{QW}/data/zones/BE_Belgium/raw/P_DA_v1")
 pf = f"{QW}/data/panel/panel_core_1h.parquet"; pk = open(pf, "rb").read()
 p = pd.read_parquet(pf); p.loc[p.index[5], "P_DA"] += 0.01; p.to_parquet(pf, index=False)
-print("V8 one changed price in the panel:", found("panel", "FAIL", "panel differs from the zone table")); open(pf, "wb").write(pk)
+print("V8 one changed price in the panel:", found("panel", "FAIL", "panel differs from the zone table in: P_DA")); open(pf, "wb").write(pk)
+other = [c for c in p.columns if c in dw.PANEL_CORE_COLS and c != "P_DA" and p[c].notna().any()][0]
+p = pd.read_parquet(pf); p.loc[p.index[7], other] += 0.01; p.to_parquet(pf, index=False)
+r, _ = quiet(lambda: dw.verify_storage(zones=Z)); d = r[(r.check == "panel") & (r.level == "FAIL")].detail
+print("V8b one changed value in another column:", len(d) == 1 and other in d.iloc[0] and "P_DA" not in d.iloc[0].replace(other, ""),
+      "|", r[r.detail.str.contains("compared with the zone tables")].detail.iloc[0][-64:]); open(pf, "wb").write(pk)
 zf = f"{QW}/data/zones/NL_Netherlands/output/Quarterwatt_NL_1h.parquet"; zk = open(zf, "rb").read()
 z = pd.read_parquet(zf); z.drop(z.index[100]).to_parquet(zf)
 r, _ = quiet(lambda: dw.verify_storage(zones=Z))
@@ -95,4 +100,7 @@ r, _ = quiet(lambda: dw.verify_storage(zones=Z))
 gone = sorted(os.path.basename(p) for p in set(mid) - set(after))
 print("V15 named:", n_warn, "| listed for removal:", listed, "| removed files:", gone, "| all else untouched:", all(after[p] == mid[p] for p in after) and set(after) <= set(mid),
       "| findings afterwards:", int(r.level.isin(["FAIL", "WARN"]).sum()))
+r, _ = quiet(lambda: dw.verify_storage())                      # all 35 zones asked, 3 downloaded
+print("V16 zones never downloaded are named, not failed:", bool(r.detail.str.contains("zones not downloaded (not checked): DE FR", regex=False).any()),
+      "| findings:", int(r.level.isin(["FAIL", "WARN"]).sum()))
 res, txt = quiet(lambda: dw.verify_storage(zones=Z)); print("V14 verdict line:", [l for l in txt.splitlines() if l.startswith(">>> ")][-1])

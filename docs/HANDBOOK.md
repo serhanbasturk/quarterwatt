@@ -164,7 +164,7 @@ Quarterwatt/
 | `.rejected` | The source refuses the request (HTTP 400). The file holds the server's reason. It is not asked again (`RETRY_REJECTED = True` asks again). |
 | `.checked` | A recent month was checked but had no data yet. It is asked again at the next monthly run. |
 
-Do not edit files in `raw/` by hand. To see whether the folder is complete and clean, run `qw.verify_storage()`: it reads only and ends with `STORAGE OK` or a list of findings, each with its remedy. Run it after `finalize()` and before you copy the data anywhere; `audit/storage_manifest.csv` lists every file with its size for the comparison after the copy. If something is left over, run `qw.clean_storage()`. It only *lists* unused items until you call it with `delete=True`. Your own folders in `Quarterwatt/` (for example `analysis/`) are never deleted.
+Do not edit files in `raw/` by hand. To see whether the folder is complete and clean, run `qw.verify_storage()`: it reads only and ends with `STORAGE OK` or a list of findings, each with its remedy. It reads the raw files of the last three months and a random sample of the older ones (a different sample every day); `full=True` checks every raw file. It expects the months from `START_DATE` on, so run it with the settings the data were downloaded with. Run it after `finalize()` and before you copy the data anywhere; `audit/storage_manifest.csv` lists every file with its size for the comparison after the copy. If something is left over, run `qw.clean_storage()`. It only *lists* unused items until you call it with `delete=True`. Your own folders in `Quarterwatt/` (for example `analysis/`) are never deleted.
 
 ---
 
