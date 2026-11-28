@@ -110,6 +110,18 @@ TESTS = [
    "R9 month before the series starts is absent: True | coverage rule: True",
    "R10 market rules: 16 rows | price limits agree with the code: True | limits: ('2026-05-29', -600.0, 4000.0) | status values: ['reported', 'verified']",
    "R11 version: 1.3"]),
+ ("verify_storage: a clean project passes, every kind of damage is found, nothing is changed", "test_verify.py", "", [
+   "V1 clean project, findings: 0 | audit result passed on: True | own folder only named: True | nothing changed: True | result files: True True",
+   "V2 manifest lists every file: True | bytes agree: True",
+   "V3 a month without file or note: True (other findings: 1)", "V4 cut-off file: True (other findings: 1)",
+   "V5 file of no month: True (other findings: 1)", "V6 a period saved twice: True (other findings: 1)",
+   "V7 leftovers named: ['P_DA_v1', 'XX_Nowhere', 'old_export', 'panel_v0', 'quarterwatt_old']",
+   "V8 one changed price in the panel: True (other findings: 1)", "V9 one hour missing in a zone table: ['panel', 'tables']",
+   "V10 key in a stored file: True | value not printed: True",
+   "V11 research mean recomputed: 3 zone-years recomputed from the 15-min tables | changed value found: True",
+   "V12 panel of an older code version: True (other findings: 1)",
+   "V13 after restoring everything, findings: 0 | data as at the start: True",
+   "V14 verdict line: >>> STORAGE OK: nothing missing, nothing damaged, nothing left over."]),
  ("resume after a disconnect (zones and recent months)", "test_resume.py", "", [
    "T1 first run calls > 50: True | state: ['BE', 'NL'] True", "T2 second run calls: 0",
    "T3 resume NL calls (smoke test only): 1 | NL back in state: True", "T4 .empty for recent months: 0 | .checked: True",

@@ -164,7 +164,7 @@ Quarterwatt/
 | `.rejected` | The source refuses the request (HTTP 400). The file holds the server's reason. It is not asked again (`RETRY_REJECTED = True` asks again). |
 | `.checked` | A recent month was checked but had no data yet. It is asked again at the next monthly run. |
 
-Do not edit files in `raw/` by hand. If something looks wrong, run `qw.clean_storage()`. It only *lists* unused items until you call it with `delete=True`. Your own folders in `Quarterwatt/` (for example `analysis/`) are never deleted.
+Do not edit files in `raw/` by hand. To see whether the folder is complete and clean, run `qw.verify_storage()`: it reads only and ends with `STORAGE OK` or a list of findings, each with its remedy. Run it after `finalize()` and before you copy the data anywhere; `audit/storage_manifest.csv` lists every file with its size for the comparison after the copy. If something is left over, run `qw.clean_storage()`. It only *lists* unused items until you call it with `delete=True`. Your own folders in `Quarterwatt/` (for example `analysis/`) are never deleted.
 
 ---
 
@@ -571,6 +571,7 @@ The column `licence` in `data_dictionary.csv` gives this per variable.
 | `update_reference(force=False)`, `load_reference(name)` | reference data (`'levies'`, `'slp'`, `'braeuer'`, `'institutions'`) |
 | `credentials_check()`, `api_check()`, `fx_check()` | diagnostics |
 | `clean_storage(delete=False)` | list (or remove) files the code no longer uses |
+| `verify_storage(sample=1500, full=False)` | check the whole project folder without changing data: layout, every month of every data set, damaged or left-over files, zone tables, panel and research tables recomputed from the zone tables, code versions, no keys in stored files; writes `audit/storage_check.csv` and `audit/storage_manifest.csv` |
 | `configure(code)` | switch the active zone (used internally; useful in your own loops) |
 
 Zone groups: `qw.CORE`, `qw.NORDIC`, `qw.CEE`, `qw.OTHER`, `qw.TURKEY`; all zones: `qw.COUNTRIES`.

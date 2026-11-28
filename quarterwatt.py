@@ -3987,6 +3987,420 @@ def clean_storage(delete=False):
 
 
 # =============================================================================
+#  STORAGE CHECK (reads only)
+# =============================================================================
+PANEL_FILES = {"panel_core_1h.parquet", "panel_monthly.csv", "panel_yearly.csv", "zones.csv",
+               "data_dictionary.csv", "data_dictionary_raw.csv", "VERSION.json"}
+RESEARCH_FILES = {"research_daily.parquet", "research_daily.stamp.json", "research_monthly.csv",
+                  "research_yearly.csv", "research_dictionary.csv", "RESEARCH_PROVENANCE.json"}
+AUDIT_FILES = {"audit_summary.csv", "audit_issues.csv", "audit_yearly.csv", "monthly_median_prices.csv",
+               "audit_level_detail.csv", "run_state.json", "storage_check.csv", "storage_manifest.csv"}
+_MARKERS = (".empty", ".rejected", ".checked")
+
+
+def _parquet_ok(path, read=False):
+    """True if the file starts and ends like a Parquet file (read=True: and can be read)."""
+    try:
+        size = os.path.getsize(path)
+        if size < 12:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(4)
+            f.seek(-4, 2)
+            tail = f.read(4)
+        if head != b"PAR1" or tail != b"PAR1":
+            return False
+        if read:
+            pd.read_parquet(path)
+        return True
+    except Exception:
+        return False
+
+
+@_keeps_zone
+def verify_storage(sample=1500, full=False, zones=None):
+    """Checks the whole Quarterwatt/ folder and changes NO data (it only writes
+    its two result files into audit/). Run it after finalize() and before the
+    data are copied anywhere.
+      layout     only the folders and files the code writes; anything else is listed
+      raw        every month of every data set of every zone has a file or a note
+                 (no data / refused / checked); files nobody uses any more; files
+                 saved twice; damaged files
+      tables     the two tables of every zone can be read, are complete in time,
+                 current, and built without failed downloads
+      panel      the combined panel holds exactly the prices of the zone tables;
+                 the yearly means are recomputed from the zone tables
+      research   the research tables exist for every zone; the yearly mean price
+                 is recomputed from the 15-minute tables
+      versions   all tables come from this code version
+      secrets    no API key or password in any stored text file
+    sample: number of raw files (chosen at random, plus all of the last three
+    months) that are read completely; every raw file is checked for its size and
+    its Parquet signature if full=True, otherwise the sample only.
+    Returns a table (check, level, zone, detail) and writes
+    audit/storage_check.csv and audit/storage_manifest.csv (every file with its
+    size; the list to compare with after a copy)."""
+    import pyarrow.parquet as pq
+    root = root_dir()
+    zones = list(zones or ALL_ZONES)
+    rows, t0 = [], time.time()
+
+    def add(check, level, zone, detail):
+        rows.append({"check": check, "level": level, "zone": zone, "detail": detail})
+
+    def guarded(check, zone, fn):
+        try:
+            fn()
+        except Exception as ex:                       # a check that cannot run is itself a finding
+            add(check, "FAIL", zone, f"check could not run: {type(ex).__name__}: {scrub(ex)[:160]}")
+
+    def rel(p):
+        return os.path.relpath(p, root)
+
+    def listing(path):
+        return sorted(os.listdir(path)) if os.path.isdir(path) else []
+
+    # ---------------- layout ----------------
+    def layout():
+        own = [e for e in listing(root) if e not in ROOT_ENTRIES]
+        if own:
+            add("layout", "INFO", "", f"your own entries in the main folder (never touched): {', '.join(own)}")
+        for e in sorted(ROOT_ENTRIES - set(listing(root)) - {"website"}):
+            add("layout", "FAIL", "", f"missing in the main folder: {e}")
+        for e in listing(os.path.join(root, "data")):
+            if e not in {"zones", "panel", "reference"}:
+                add("layout", "WARN", "", f"not written by the code: data/{e}")
+        known = {zone_folder_name(c): c for c in ALL_ZONES}
+        for z in listing(os.path.join(root, "data", "zones")):
+            if z not in known:
+                add("layout", "WARN", "", f"unknown zone folder: data/zones/{z}")
+        for e in listing(os.path.join(root, "data", "panel")):
+            if e not in PANEL_FILES | RESEARCH_FILES:
+                add("layout", "WARN", "", f"not written by the code: data/panel/{e}")
+        for e in listing(os.path.join(root, "audit")):
+            if e not in AUDIT_FILES:
+                add("layout", "WARN", "", f"not written by the code: audit/{e}")
+        for e in listing(os.path.join(root, "fx_rates")):
+            if not re.fullmatch(r"EUR_[A-Z]{3}_monthly\.csv", e):
+                add("layout", "WARN", "", f"not written by the code: fx_rates/{e}")
+        for e in listing(os.path.join(root, "code")):
+            if e not in {"quarterwatt.py", "__pycache__"}:
+                add("layout", "WARN", "", f"not the current code file: code/{e}")
+        ref = os.path.join(root, "data", "reference")
+        for parts in (("tariffs", "DE_levies.csv"), ("institutions.csv",), ("load_profiles", "bdew_slp.parquet"),
+                      ("load_profiles", "braeuer2020.parquet")):
+            if not os.path.exists(os.path.join(ref, *parts)):
+                add("layout", "WARN", "", f"reference file missing: data/reference/{'/'.join(parts)} -> update_reference()")
+        for cur in ("PLN", "RON", "CZK", "HUF", "HRK", "TRY"):
+            if not os.path.exists(os.path.join(root, "fx_rates", f"EUR_{cur}_monthly.csv")):
+                add("layout", "FAIL", "", f"exchange rates missing: fx_rates/EUR_{cur}_monthly.csv")
+    guarded("layout", "", layout)
+
+    # ---------------- raw files and zone tables ----------------
+    all_raw, recent_raw, zone_stats = [], [], {}
+    recent_from = f"{pd.Timestamp.now() - pd.DateOffset(months=3):%Y-%m}"
+    g = globals()
+
+    def raw_zone(code):
+        saved = {k: g[k] for k in _ALL_ON}
+        try:
+            g.update(_ALL_ON)
+            configure(code)
+            active = [d for d in DATASETS if d["group"] in GROUPS]
+            expected = {d["cache"]: {f"{s:%Y-%m-%d}" for s, _ in segments(d["segment"])} for d in active}
+            names = {d["name"] for d in DATASETS}
+        finally:
+            g.update(saved)
+        folder, prefix = zone_location(code)
+        if not os.path.isdir(folder):
+            add("raw", "FAIL", code, "zone folder missing (never downloaded?)")
+            return
+        for e in listing(folder):
+            if e not in ZONE_ENTRIES:
+                add("layout", "WARN", code, f"not raw/ or output/: {rel(os.path.join(folder, e))}")
+        raw = os.path.join(folder, "raw")
+        n_files = n_missing = n_stale = n_dupl = n_small = 0
+        missing_by = {}
+        for cache in listing(raw):
+            if cache not in expected:
+                if cache not in _all_caches(code):
+                    add("raw", "WARN", code, f"raw folder no data set uses: {rel(os.path.join(raw, cache))}")
+                continue
+        for cache, starts in expected.items():
+            cdir = os.path.join(raw, cache)
+            have, marks = {}, set()
+            for e in listing(cdir):
+                start = e[:10]
+                p = os.path.join(cdir, e)
+                if e.endswith(".parquet"):
+                    have.setdefault(start, []).append(p)
+                    n_files += 1
+                    all_raw.append(p)
+                    if start[:7] >= recent_from:
+                        recent_raw.append(p)
+                    if os.path.getsize(p) < 12:
+                        n_small += 1
+                        add("raw", "FAIL", code, f"empty or cut-off file: {rel(p)}")
+                elif e.endswith(_MARKERS):
+                    marks.add(start)
+                else:
+                    add("raw", "WARN", code, f"leftover file: {rel(p)}")
+                    continue
+                if start not in starts:
+                    n_stale += 1
+                    add("raw", "WARN", code, f"belongs to no month of the data set: {rel(p)}")
+            for start, files in have.items():
+                if len(files) > 1 and start in starts:
+                    n_dupl += 1
+                    add("raw", "WARN", code, f"{len(files)} files for one period: {rel(os.path.dirname(files[0]))}/{start}_*")
+            lost = sorted(starts - set(have) - marks)
+            if lost:
+                n_missing += len(lost)
+                missing_by[cache] = lost
+        for cache, lost in sorted(missing_by.items()):
+            add("raw", "WARN", code, f"{cache}: {len(lost)} period(s) without file or note "
+                f"({lost[0][:7]} .. {lost[-1][:7]}) -> the next run() asks for them")
+        zone_stats[code] = {"raw_files": n_files, "raw_missing": n_missing, "raw_stale": n_stale, "raw_double": n_dupl}
+
+        # ---- tables of the zone ----
+        out = os.path.join(folder, "output")
+        f1, f15, man = (os.path.join(out, f"{prefix}_1h.parquet"), os.path.join(out, f"{prefix}_15min.parquet"),
+                        os.path.join(out, "manifest.json"))
+        allowed = {os.path.basename(f1), os.path.basename(f15), "manifest.json", "gap_report.csv", "quality_report.csv",
+                   "raw_combined", "gap_retried.json", f"{prefix}_1h.csv", f"{prefix}_15min.csv"}
+        for e in listing(out):
+            if e not in allowed:
+                add("layout", "WARN", code, f"not written by the code: {rel(os.path.join(out, e))}")
+        for e in listing(os.path.join(out, "raw_combined")):
+            if not e.endswith(".parquet") or e[:-8] not in names:
+                add("layout", "WARN", code, f"table of no current data set: {rel(os.path.join(out, 'raw_combined', e))}")
+        for p in (f1, f15, man):
+            if not os.path.exists(p):
+                add("tables", "FAIL", code, f"missing: {rel(p)}")
+        if not (os.path.exists(f1) and os.path.exists(f15)):
+            return
+        if not (_parquet_ok(f1) and _parquet_ok(f15)):
+            add("tables", "FAIL", code, "a zone table is damaged (not a complete Parquet file)")
+            return
+        cols = pq.read_schema(f1).names
+        h = pd.read_parquet(f1, columns=[c for c in ["P_DA"] if c in cols])
+        n15 = pq.read_metadata(f15).num_rows
+        if not (h.index.is_unique and h.index.is_monotonic_increasing):
+            add("tables", "FAIL", code, "hourly table: time stamps not unique or not in order")
+        step = pd.Series(h.index.tz_convert("UTC")).diff().dropna()
+        if len(step) and not (step == pd.Timedelta("1h")).all():
+            add("tables", "FAIL", code, f"hourly table: {int((step != pd.Timedelta('1h')).sum())} breaks in the hourly time axis")
+        if abs(n15 - 4 * len(h)) > 4:
+            add("tables", "FAIL", code, f"15-min table has {n15:,} rows, 4 x hourly = {4 * len(h):,}")
+        if "P_DA" in h.columns and h["P_DA"].notna().any():
+            last = h["P_DA"].last_valid_index()
+            age = (pd.Timestamp.now(tz=last.tz) - last).days
+            if age > 5:
+                add("tables", "WARN", code, f"day-ahead price ends {age} days ago ({str(last)[:10]}) -> run()")
+            # the panel stores float32: the zone prices are compared at that precision
+            zone_stats[code].update(p_count=int(h["P_DA"].count()), rows=len(h),
+                                    p_sum=float(h["P_DA"].astype("float32").astype("float64").sum()),
+                                    last=str(last)[:10])
+            m = h["P_DA"].groupby(h.index.tz_localize(None).year).mean()
+            zone_stats[code]["yearly"] = m.to_dict()
+        else:
+            add("tables", "FAIL", code, "no day-ahead price in the hourly table")
+        if os.path.exists(man):
+            mj = _read_json(man)
+            nf = len([f for f in mj.get("failures", []) if not str(f.get("dataset", "")).startswith("BalE_Volume")])
+            if nf:
+                add("tables", "WARN", code, f"{nf} period(s) failed at the last download -> run() asks again")
+            for key in ("currency_unconverted", "currency_unknown", "currency_check_skipped"):
+                if mj.get(key):
+                    add("tables", "FAIL" if key == "currency_unconverted" else "WARN", code,
+                        f"manifest {key}: {sorted(set(map(str, mj[key])))[:4]}")
+
+    for code in zones:
+        print(f"\r   raw files and tables: {code} ...            ", end="")
+        guarded("raw", code, lambda: raw_zone(code))
+    print("\r" + " " * 60 + "\r", end="")
+
+    # ---------------- readability of raw files ----------------
+    def readable():
+        rng = np.random.default_rng(0)
+        pool = sorted(set(all_raw) - set(recent_raw))
+        pick = list(rng.choice(pool, size=min(int(sample), len(pool)), replace=False)) if pool and sample else []
+        deep = sorted(set(recent_raw)) + pick
+        bad = [p for i, p in enumerate(deep)
+               if (print(f"\r   reading raw files: {i + 1}/{len(deep)} ...   ", end="") or True) and not _parquet_ok(p, read=True)]
+        n_sig = 0
+        if full:
+            rest = sorted(set(all_raw) - set(deep))
+            for i, p in enumerate(rest):
+                if i % 500 == 0:
+                    print(f"\r   signature of raw files: {i}/{len(rest)} ...   ", end="")
+                if not _parquet_ok(p):
+                    bad.append(p)
+            n_sig = len(rest)
+        print("\r" + " " * 60 + "\r", end="")
+        for p in bad:
+            add("readable", "FAIL", "", f"damaged raw file: {rel(p)} -> delete it, run() fetches it again")
+        add("readable", "INFO", "", f"{len(deep):,} raw files read completely ({len(set(recent_raw)):,} of the last three months, "
+            f"{len(pick):,} at random), {n_sig:,} more checked by signature, of {len(all_raw):,}")
+    guarded("readable", "", readable)
+
+    # ---------------- panel ----------------
+    pdir = panel_dir()
+
+    def panel():
+        missing = sorted(f for f in PANEL_FILES - {"data_dictionary_raw.csv"} if not os.path.exists(os.path.join(pdir, f)))
+        for f in missing:
+            add("panel", "FAIL", "", f"missing: data/panel/{f} -> finalize()")
+        if missing:
+            return
+        ver = _read_json(os.path.join(pdir, "VERSION.json"))
+        if ver.get("code_version") != CODE_VERSION:
+            add("versions", "FAIL", "", f"panel built with code {ver.get('code_version')}, this is {CODE_VERSION} -> finalize(COUNTRIES)")
+        notpass = {z: r for z, r in (ver.get("zones") or {}).items() if r != "PASS" and z in zones}
+        if notpass:
+            add("panel", "WARN", "", f"zones not PASS at the last audit: {notpass}")
+        p = pd.read_parquet(os.path.join(pdir, "panel_core_1h.parquet"), columns=["zone", "P_DA"])
+        if ver.get("panel_rows") != len(p):
+            add("panel", "FAIL", "", f"VERSION.json says {ver.get('panel_rows'):,} rows, the panel has {len(p):,}")
+        p["P_DA"] = p["P_DA"].astype("float64")
+        gp = p.groupby("zone", observed=True)["P_DA"].agg(["size", "count", "sum"])
+        yr = pd.read_csv(os.path.join(pdir, "panel_yearly.csv"))
+        ycol = next((c for c in ("year", "period") if c in yr.columns), None)
+        for code in zones:
+            zs = zone_stats.get(code, {})
+            if "p_count" not in zs:
+                continue
+            if code not in gp.index:
+                add("panel", "FAIL", code, "zone table exists but the zone is not in the panel -> finalize()")
+                continue
+            r = gp.loc[code]
+            if int(r["size"]) != zs["rows"] or int(r["count"]) != zs["p_count"] or not np.isclose(r["sum"], zs["p_sum"], rtol=1e-9, atol=1e-6):
+                add("panel", "FAIL", code, f"panel differs from the zone table (rows {int(r['size']):,} / {zs['rows']:,}, "
+                    f"prices {int(r['count']):,} / {zs['p_count']:,}) -> finalize()")
+            if ycol and "P_DA_mean" in yr.columns:
+                y = yr[yr["zone"] == code].set_index(ycol)["P_DA_mean"]
+                diff = [(int(k), round(float(v), 4), round(float(y.get(int(k), np.nan)), 4)) for k, v in zs["yearly"].items()
+                        if not (np.isnan(v) and np.isnan(y.get(int(k), np.nan))) and not np.isclose(v, y.get(int(k), np.nan), atol=2e-4)]
+                if diff:
+                    add("panel", "FAIL", code, f"yearly mean price differs from the zone table (year, table, panel): {diff[:3]}")
+        extra = sorted(set(gp.index) - set(ALL_ZONES))
+        if extra:
+            add("panel", "WARN", "", f"zones in the panel the code does not know: {extra}")
+    guarded("panel", "", panel)
+
+    # ---------------- research panel ----------------
+    def research():
+        have = [f for f in RESEARCH_FILES if os.path.exists(os.path.join(pdir, f))]
+        if not have:
+            add("research", "INFO", "", "no research panel yet (build_research_panel())")
+            return
+        for f in sorted(RESEARCH_FILES - set(have)):
+            add("research", "FAIL", "", f"missing: data/panel/{f} -> build_research_panel()")
+        if len(have) < len(RESEARCH_FILES):
+            return
+        prov = _read_json(os.path.join(pdir, "RESEARCH_PROVENANCE.json"))
+        txt = json.dumps(prov)
+        if f'"{CODE_VERSION}"' not in txt:
+            add("versions", "FAIL", "", f"research panel not built with code {CODE_VERSION} -> build_research_panel()")
+        y = pd.read_csv(os.path.join(pdir, "research_yearly.csv"))
+        want = [z for z in zones if "p_count" in zone_stats.get(z, {})]
+        lost = sorted(set(want) - set(y["zone"]))
+        if lost:
+            add("research", "FAIL", "", f"zones without research results: {lost} -> build_research_panel()")
+        n_cmp = 0
+        for code in want:
+            if code not in set(y["zone"]):
+                continue
+            folder, prefix = zone_location(code)
+            p15 = pd.read_parquet(os.path.join(folder, "output", f"{prefix}_15min.parquet"), columns=["P_DA"])["P_DA"]
+            m = p15.groupby(p15.index.tz_localize(None).year).mean()
+            t = y[(y["zone"] == code) & (y["coverage"] == 1)].set_index("year")["p_mean"]      # every day of the span counted
+            diff = [(int(k), round(float(m.get(k, np.nan)), 3), round(float(v), 3)) for k, v in t.items()
+                    if not np.isclose(m.get(k, np.nan), v, rtol=1e-4, atol=1e-3)]
+            n_cmp += len(t)
+            if diff:
+                add("research", "FAIL", code, f"yearly mean price differs from the 15-min table (year, table, research): {diff[:3]}")
+            newest = y[y["zone"] == code]["year"].max()
+            if newest < int(zone_stats[code]["last"][:4]):
+                add("research", "WARN", code, f"research results end {newest}, the data {zone_stats[code]['last']} -> build_research_panel()")
+        add("research", "INFO", "", f"{n_cmp} zone-years recomputed from the 15-min tables")
+    guarded("research", "", research)
+
+    # ---------------- versions of the zone runs ----------------
+    def versions():
+        st = _run_state()
+        old = sorted(z for z in zones if "p_count" in zone_stats.get(z, {})
+                     and CODE_VERSION not in ((st.get(z) or {}).get("code_version"), (st.get(z) or {}).get("rebuilt_code")))
+        if old:
+            add("versions", "WARN", "", f"tables not built with code {CODE_VERSION}: {old} -> finalize({old})")
+    guarded("versions", "", versions)
+
+    # ---------------- secrets, manifest ----------------
+    def secrets():
+        vals = [v for v in (ENTSOE_API_KEY, NTP_CLIENT_ID, NTP_CLIENT_SECRET, EPIAS_USERNAME, EPIAS_PASSWORD)
+                if isinstance(v, str) and len(v) >= 8]
+        text_ext = (".json", ".csv", ".md", ".txt", ".py", ".rejected", ".ipynb", ".html", ".yml", ".yaml", ".log")
+        files, n_txt, hits = [], 0, []
+        for d, _, fs in os.walk(root):
+            if os.path.basename(d) == "__pycache__":
+                continue
+            for f in fs:
+                p = os.path.join(d, f)
+                try:
+                    size = os.path.getsize(p)
+                except OSError:
+                    continue
+                files.append((rel(p), size))
+                if f.endswith(text_ext) and 0 < size < 20e6 and "braeuer2020_raw" not in d:
+                    n_txt += 1
+                    try:
+                        with open(p, encoding="utf-8", errors="replace") as fh:
+                            txt = fh.read()
+                    except OSError:
+                        continue
+                    if any(v in txt for v in vals) or (_TOKEN_RE.search(txt) and not p.endswith(".py")):
+                        hits.append(rel(p))
+        for p in hits:
+            add("secrets", "FAIL", "", f"an API key or password stands in {p} -> scrub_files(), then check by hand")
+        add("secrets", "INFO", "", f"{n_txt:,} text files searched for {len(vals)} loaded secret value(s) and for keys in web addresses")
+        os.makedirs(os.path.join(root, "audit"), exist_ok=True)
+        man = pd.DataFrame(files, columns=["path", "bytes"]).sort_values("path")
+        man = man[~man["path"].isin([os.path.join("audit", "storage_manifest.csv"), os.path.join("audit", "storage_check.csv")])]
+        man.to_csv(os.path.join(root, "audit", "storage_manifest.csv"), index=False)
+        add("manifest", "INFO", "", f"{len(man):,} files, {man['bytes'].sum() / 1e9:.2f} GB -> audit/storage_manifest.csv")
+    guarded("secrets", "", secrets)
+
+    res = pd.DataFrame(rows, columns=["check", "level", "zone", "detail"])
+    res.to_csv(os.path.join(root, "audit", "storage_check.csv"), index=False)
+    checks = ["layout", "raw", "readable", "tables", "panel", "research", "versions", "secrets"]
+    print("=" * 78 + f"\nSTORAGE CHECK  {root}   ({(time.time() - t0) / 60:.1f} min)")
+    tot = pd.DataFrame(zone_stats).T
+    if len(tot):
+        print(f"   zones: {len(tot)} | raw files: {int(tot['raw_files'].sum()):,} | periods without file or note: "
+              f"{int(tot['raw_missing'].sum())} | files of no period: {int(tot['raw_stale'].sum())} | periods saved twice: {int(tot['raw_double'].sum())}")
+    for c in checks:
+        lv = res[res["check"] == c]["level"]
+        verdict = "FAIL" if (lv == "FAIL").any() else "WARN" if (lv == "WARN").any() else "PASS"
+        print(f"   {c:9s} {verdict}   ({int((lv == 'FAIL').sum())} FAIL, {int((lv == 'WARN').sum())} WARN)")
+    bad = res[res["level"].isin(["FAIL", "WARN"])]
+    if len(bad):
+        print("\nFINDINGS:")
+        for lvl in ("FAIL", "WARN"):
+            part = bad[bad["level"] == lvl]
+            for _, r in part.head(40).iterrows():
+                print(f"   {lvl}  {r['check']:9s} {r['zone']:7s} {r['detail']}")
+            if len(part) > 40:
+                print(f"   ... {len(part) - 40} more {lvl} (all in audit/storage_check.csv)")
+    print("\nFOR THE RECORD:")
+    for _, r in res[res["level"] == "INFO"].iterrows():
+        print(f"   {r['check']:9s} {r['detail']}")
+    n_f, n_w = int((res["level"] == "FAIL").sum()), int((res["level"] == "WARN").sum())
+    print("\n>>> " + ("STORAGE OK: nothing missing, nothing damaged, nothing left over." if not n_f and not n_w else
+                      f"{n_f} FAIL, {n_w} WARN -> see FINDINGS (full list: audit/storage_check.csv)"))
+    return res
+
+
+# =============================================================================
 #  REFERENCE DATA (static, not per zone): load profiles, German levies
 # =============================================================================
 #  Quarterwatt/data/reference/
