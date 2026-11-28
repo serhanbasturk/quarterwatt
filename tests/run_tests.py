@@ -121,6 +121,7 @@ TESTS = [
    "V11 research mean recomputed: 3 zone-years recomputed from the 15-min tables | changed value found: True",
    "V12 panel of an older code version: True (other findings: 1)",
    "V13 after restoring everything, findings: 0 | data as at the start: True",
+   "V15 named: 2 | listed for removal: ['BalE_Volume_aFRR', 'Imbalance_Volumes.parquet'] | removed files: ['2024-01-01_2024-02-01__BE.parquet', 'Imbalance_Volumes.parquet'] | all else untouched: True | findings afterwards: 0",
    "V14 verdict line: >>> STORAGE OK: nothing missing, nothing damaged, nothing left over."]),
  ("resume after a disconnect (zones and recent months)", "test_resume.py", "", [
    "T1 first run calls > 50: True | state: ['BE', 'NL'] True", "T2 second run calls: 0",

@@ -3910,16 +3910,16 @@ _ALL_ON = {"USE_ELIA": True, "USE_REGELLEISTUNG": True, "USE_WEATHER": True, "US
            "USE_FRED": True}
 
 
-def _all_caches(code):
-    """Raw folder names of ALL data sets a zone can have (independent of the
-    current USE_* switches), so clean_storage never removes data that is
-    only switched off."""
+def _all_caches(code, key="cache"):
+    """Raw folder names (key="name": data set names) of ALL data sets a zone can
+    have (independent of the current USE_* switches), so clean_storage never
+    removes data that is only switched off."""
     g = globals()
     saved = {k: g[k] for k in _ALL_ON}
     try:
         g.update(_ALL_ON)
         configure(code)
-        return {d["cache"] for d in DATASETS}
+        return {d[key] for d in DATASETS}
     finally:
         g.update(saved)
 
@@ -3930,6 +3930,7 @@ def clean_storage(delete=False):
     that the code no longer uses:
       * zone folders of unknown zones, files/folders in a zone besides raw/ output/
       * raw/<cache> folders no data set of that zone uses (old cache versions)
+      * output/raw_combined tables of data sets that no longer exist
       * *.bak files left by an interrupted gap re-fetch (restored if the
         original file is missing, otherwise removed)
     Raw data in use, outputs, audit, panel and fx rates are never touched.
@@ -3953,6 +3954,11 @@ def clean_storage(delete=False):
             if e not in ZONE_ENTRIES:
                 plan.append((os.path.join(zpath, e), "not raw/ or output/"))
         used = _all_caches(known[z])
+        names = _all_caches(known[z], "name")
+        comb = os.path.join(zpath, "output", "raw_combined")
+        for e in sorted(os.listdir(comb)) if os.path.isdir(comb) else []:
+            if e.endswith(".parquet") and e[:-8] not in names:      # written for a data set that no longer exists
+                plan.append((os.path.join(comb, e), "combined table of no current data set"))
         raw = os.path.join(zpath, "raw")
         for e in sorted(os.listdir(raw)) if os.path.isdir(raw) else []:
             if e not in used:

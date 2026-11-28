@@ -84,4 +84,15 @@ print("V12 panel of an older code version:", found("versions", "FAIL", "panel bu
 res, txt = quiet(lambda: dw.verify_storage(zones=Z, full=True))
 print("V13 after restoring everything, findings:", int((res.level.isin(["FAIL", "WARN"]) & ~res.detail.str.contains("not PASS at the last audit")).sum()), "| data as at the start:", snapshot() == before)
 quiet(lambda: dw.audit()); v = json.loads(vk); v["zones"] = {z: "PASS" for z in v["zones"]}; json.dump(v, open(vj, "w"))
+# V15 what verify_storage names as left over, clean_storage removes, and nothing else
+for stray in [f"{QW}/data/zones/BE_Belgium/raw/BalE_Volume_aFRR/2024-01-01_2024-02-01__BE.parquet",
+              f"{QW}/data/zones/BE_Belgium/output/raw_combined/Imbalance_Volumes.parquet"]:
+    os.makedirs(os.path.dirname(stray), exist_ok=True); open(stray, "wb").write(keep)
+r, _ = quiet(lambda: dw.verify_storage(zones=Z)); n_warn = int((r.level == "WARN").sum())
+plan, _ = quiet(lambda: dw.clean_storage()); listed = sorted(os.path.basename(p) for p, _ in plan)
+mid = snapshot(); quiet(lambda: dw.clean_storage(delete=True)); after = snapshot()
+r, _ = quiet(lambda: dw.verify_storage(zones=Z))
+gone = sorted(os.path.basename(p) for p in set(mid) - set(after))
+print("V15 named:", n_warn, "| listed for removal:", listed, "| removed files:", gone, "| all else untouched:", all(after[p] == mid[p] for p in after) and set(after) <= set(mid),
+      "| findings afterwards:", int(r.level.isin(["FAIL", "WARN"]).sum()))
 res, txt = quiet(lambda: dw.verify_storage(zones=Z)); print("V14 verdict line:", [l for l in txt.splitlines() if l.startswith(">>> ")][-1])
