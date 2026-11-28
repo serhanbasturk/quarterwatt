@@ -91,6 +91,8 @@ TESTS = [
    "M8 shape of price = hour + 10: {'p_night': 12.5, 'p_morning': 17.5, 'p_midday': 22.5, 'p_evening': 29.0, 'spread': 23.0, 'spread_h': 23.0, 'rank_d1': 1.0, 'rank_d7': 1.0} | pcf single shift: 1.0233 = 22/21.5",
    "M9 equal plan prices: order of the intervals does not matter: True | energy kept: True | cap < 1 refused: True | storage schedule unique: True",
    "M10 a real gap is not filled by the lag: 3 | skipped hour is: True | hour with a missing quarter has no block price: 4 | 25-hour day: 70.0 70.0 | hourly load on 15-min prices, coverage: 0.25 | night shift, first morning (a Monday / a Tuesday): 0.0 6.0",
+   "M11 second algorithm: ['highs', 'highs-ds'] | same schedule: True | unsolved days left out: 3",
+   "note: storage dispatch not solved on 3 day(s) (2025-03-01, 2025-03-02, 2025-03-03) -> left out",
    "P1 kept after the limits of the delivery day: [0, 0, 1, 0, 0, 1, 0] [1, 1, 1, 1, 1, 1, 1] | removed: 5", "P1 TR untouched: 7",
    "P2 VRE by year: [nan, 300.0, 308.8, 315.0] | gap stays empty: 0 | residual 2023-01: 700.0 | types: [1, 2, 3]",
    "'VRE_share': [nan, 0.3, 0.309, 0.315], 'solar_share': [nan, 0.1, 0.1, 0.1], 'wind_share': [0.2, 0.2, 0.209, 0.215], 'VRE_share_lb': [0.2, 0.3, 0.309, 0.314], 'VRE_types_min': [1, 2, 2, 2], 'VRE_types_zone': [3, 3, 3, 3]} | hours 2021: 0 8760",

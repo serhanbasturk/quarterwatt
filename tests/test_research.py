@@ -98,6 +98,24 @@ print("M10 a real gap is not filled by the lag:", int(lg.loc["2025-10-29 10:15":
       "| hour with a missing quarter has no block price:", int(hb.loc["2025-10-22 10:00":"2025-10-22 10:45"].isna().sum()),
       "| 25-hour day:", float(sf["spread"].iloc[0]), float(sf["spread_h"].iloc[0]), "| hourly load on 15-min prices, coverage:", round(misaligned["coverage"], 2),
       "| night shift, first morning (a Monday / a Tuesday):", qw.reference_profile(iy[iy >= pd.Timestamp("2025-01-06", tz=TZ)], "night_shift").iloc[:6].sum(), qw.reference_profile(iy[iy >= pd.Timestamp("2025-01-07", tz=TZ)], "night_shift").iloc[:6].sum())
+# M11 the solver ends without a verdict (seen on real data, HiGHS status 15): the other algorithms give the
+#     same schedule; a day no algorithm solves is left out and reported, it does not stop the run
+import scipy.optimize as _so
+_real, _calls = _so.linprog, []
+class _NoVerdict: status = 4; message = "HiGHS Status 15: model_status is Unknown"; x = None
+p11 = np.random.default_rng(11).normal(50, 30, 24)
+ref11 = qw.storage_dispatch(p11)
+def _first_fails(*a, **k):
+    _calls.append(k["method"])
+    return _NoVerdict() if k["method"] == "highs" else _real(*a, **k)
+_so.linprog = _first_fails
+alt11 = qw.storage_dispatch(p11)
+_so.linprog = lambda *a, **k: _NoVerdict()
+i11 = pd.date_range("2025-03-01", "2025-03-04", freq="1h", inclusive="left", tz=TZ)
+d11 = qw.storage_value(pd.Series(np.random.default_rng(12).normal(50, 30, len(i11)), index=i11), by_day=True)
+_so.linprog = _real
+print("M11 second algorithm:", _calls, "| same schedule:", bool(np.allclose(ref11[0], alt11[0], atol=1e-6) and np.allclose(ref11[1], alt11[1], atol=1e-6)),
+      "| unsolved days left out:", int(d11["revenue"].isna().sum()))
 
 # ------------------------------------------------- pipeline rules (price limits, renewables sum)
 qw.configure("DE")

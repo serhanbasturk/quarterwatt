@@ -4521,15 +4521,26 @@ def storage_dispatch(plan, dt=1.0, hours=None, rte=None, cycles=None):
     hours = RESEARCH_PARAMS["storage_hours"] if hours is None else hours
     rte = RESEARCH_PARAMS["storage_rte"] if rte is None else rte
     cycles = RESEARCH_PARAMS["storage_cycles"] if cycles is None else cycles
-    p = np.asarray(plan, dtype=float)
-    n = len(p)
-    p = p + 1e-7 * np.arange(n)       # equal plan prices: the earlier interval counts as cheaper (unique, reproducible)
+    p0 = np.asarray(plan, dtype=float)
+    n = len(p0)
     A_ub, b_ub, A_eq, b_eq = _storage_matrices(n, float(dt), float(hours), float(rte), float(cycles))
-    res = linprog(np.concatenate([p, -p]) * dt, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq,
-                  bounds=(0, 1), method="highs")
-    if res.status != 0:
-        raise RuntimeError(f"storage dispatch not solved: {res.message}")
-    return res.x[:n], res.x[n:]
+    tie = 1e-7 * np.arange(n)         # equal plan prices: the earlier interval counts as cheaper (unique, reproducible)
+    # The solver occasionally ends without a verdict on a harmless day ("model status
+    # unknown"): the same problem is then given to its other algorithms, last with
+    # prices rounded to 1e-6 EUR/MWh. Every accepted answer is a proven optimum.
+    msg = ""
+    for method, p in (("highs", p0 + tie), ("highs-ds", p0 + tie), ("highs-ipm", p0 + tie),
+                      ("highs-ds", np.round(p0, 6) + tie), ("highs-ipm", np.round(p0, 6) + tie)):
+        try:
+            res = linprog(np.concatenate([p, -p]) * dt, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq,
+                          bounds=(0, 1), method=method)
+        except ValueError as ex:      # a scipy without this method name
+            msg = msg or str(ex)
+            continue
+        if res.status == 0 and res.x is not None:
+            return res.x[:n], res.x[n:]
+        msg = res.message
+    raise RuntimeError(f"storage dispatch not solved: {msg}")
 
 
 def storage_value(price, hours=None, rte=None, cycles=None, plan=None, by_day=False):
@@ -4552,19 +4563,28 @@ def storage_value(price, hours=None, rte=None, cycles=None, plan=None, by_day=Fa
     slots = _slots(price)
     k = max(int(round(1 / dt)), 1)                                # intervals per hour
     rev, cyc = np.full(len(days), np.nan), np.full(len(days), np.nan)
+    unsolved, last_error = [], ""
     for i in range(len(days)):
         m = slots[i]
         pe, pp = Pe[i, m], Pp[i, m]
         if not len(pe) or np.isnan(pe).any() or np.isnan(pp).any():
             continue
         blocks = pp.reshape(-1, k) if k > 1 and len(pp) % k == 0 else None
-        if blocks is not None and (blocks == blocks[:, :1]).all():   # hourly prices on a finer grid: solve per hour
-            c, d = storage_dispatch(blocks[:, 0], dt * k, hours, rte, cycles)
-            c, d = np.repeat(c, k), np.repeat(d, k)
-        else:
-            c, d = storage_dispatch(pp, dt, hours, rte, cycles)
+        try:
+            if blocks is not None and (blocks == blocks[:, :1]).all():   # hourly prices on a finer grid: solve per hour
+                c, d = storage_dispatch(blocks[:, 0], dt * k, hours, rte, cycles)
+                c, d = np.repeat(c, k), np.repeat(d, k)
+            else:
+                c, d = storage_dispatch(pp, dt, hours, rte, cycles)
+        except RuntimeError as ex:    # one unsolved day must not stop twelve years: left out and reported
+            unsolved.append(str(days[i])[:10])
+            last_error = str(ex)
+            continue
         rev[i] = float(((d - c) * pe).sum() * dt)
         cyc[i] = float(d.sum() * dt / np.sqrt(rte) / hours)
+    if unsolved:
+        print(f"   note: storage dispatch not solved on {len(unsolved)} day(s) ({', '.join(unsolved[:5])}"
+              f"{' ...' if len(unsolved) > 5 else ''}) -> left out [{last_error[-90:]}]")
     daily = pd.DataFrame({"revenue": rev, "cycles": cyc}, index=days)
     daily.index.name = "date"
     if by_day:
