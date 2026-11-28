@@ -125,6 +125,16 @@ TESTS = [
    "V13 after restoring everything, findings: 0 | data as at the start: True",
    "V15 named: 2 | listed for removal: ['BalE_Volume_aFRR', 'Imbalance_Volumes.parquet'] | removed files: ['2024-01-01_2024-02-01__BE.parquet', 'Imbalance_Volumes.parquet'] | all else untouched: True | findings afterwards: 0",
    "V14 verdict line: >>> STORAGE OK: nothing missing, nothing left over, nothing damaged (raw files read: the last three months and 1,500 at random of"]),
+ ("monthly_update: one call without a person, data folder from QUARTERWATT_DIR, report and exit code", "test_monthly.py", "", [
+   "U1 no key: FAIL | said so: True | no zone folder: True | report written: FAIL",
+   "U1 without a keyboard the key is not asked for: error: ENTSOE_API_KEY is not set",
+   "U2 no exchange rates: FAIL | nothing downloaded: True",
+   "U3 run: WARN | zones updated: 2 | panel: True True | research: True | storage FAIL: 0 | nothing outside the folder: True | verbose table left out: True",
+   "U3 history lines: 3 | last: WARN | key in no report: True",
+   "U4 one zone with failed months: WARN | incomplete: ['NL'] | updated: 1 | asked twice: True | panel still built: True",
+   "U5 error: FAIL | stopped by an error: ValueError: boom securi | token masked: True",
+   "U6 script without key: exit 1 | report: FAIL",
+   "U7 empty data disk: exit 1 | refused before any download: True | no data folder: True"]),
  ("resume after a disconnect (zones and recent months)", "test_resume.py", "", [
    "T1 first run calls > 50: True | state: ['BE', 'NL'] True", "T2 second run calls: 0",
    "T3 resume NL calls (smoke test only): 1 | NL back in state: True", "T4 .empty for recent months: 0 | .checked: True",
@@ -168,7 +178,8 @@ for name, script, _mod, expect in TESTS:
     shutil.copy(CODE, os.path.join(d, "quarterwatt.py"))
     t0 = time.time()
     p = subprocess.run([sys.executable, "-W", "ignore::ResourceWarning", script], cwd=d,
-                       capture_output=True, text=True, timeout=2400)
+                       capture_output=True, text=True, timeout=2400,
+                       env=dict(os.environ, QW_REPO=os.path.dirname(HERE)))
     out = p.stdout + p.stderr
     missing = [e for e in expect if e not in out]
     ok = not missing and p.returncode == 0

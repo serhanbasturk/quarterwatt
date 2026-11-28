@@ -226,7 +226,11 @@ def _on_drive():
 
 
 def root_dir():
-    """Quarterwatt/ - the ONE main folder of the project."""
+    """Quarterwatt/ - the ONE main folder of the project. The environment
+    variable QUARTERWATT_DIR names another place (a server, an external disk)."""
+    custom = os.environ.get("QUARTERWATT_DIR", "").strip()
+    if custom:
+        return custom
     return os.path.join(DRIVE_ROOT, PROJECT_NAME) if _on_drive() else PROJECT_NAME
 
 
@@ -251,7 +255,12 @@ ENTSOE_API_KEY = _secret("ENTSOE_API_KEY")
 
 
 def get_api_key():
-    return ENTSOE_API_KEY or _secret("ENTSOE_API_KEY") or getpass.getpass("ENTSO-E API key: ")
+    key = ENTSOE_API_KEY or _secret("ENTSOE_API_KEY")
+    if key:
+        return key
+    if "ipykernel" not in sys.modules and not (sys.stdin and sys.stdin.isatty()):
+        raise RuntimeError("ENTSOE_API_KEY is not set (environment variable or Colab Secret)")   # nobody to ask
+    return getpass.getpass("ENTSO-E API key: ")
 
 
 def credentials_check():
@@ -4000,7 +4009,8 @@ PANEL_FILES = {"panel_core_1h.parquet", "panel_monthly.csv", "panel_yearly.csv",
 RESEARCH_FILES = {"research_daily.parquet", "research_daily.stamp.json", "research_monthly.csv",
                   "research_yearly.csv", "research_dictionary.csv", "RESEARCH_PROVENANCE.json"}
 AUDIT_FILES = {"audit_summary.csv", "audit_issues.csv", "audit_yearly.csv", "monthly_median_prices.csv",
-               "audit_level_detail.csv", "run_state.json", "storage_check.csv", "storage_manifest.csv"}
+               "audit_level_detail.csv", "run_state.json", "storage_check.csv", "storage_manifest.csv",
+               "last_run.json", "run_history.csv"}
 _MARKERS = (".empty", ".rejected", ".checked")
 
 
@@ -4021,6 +4031,13 @@ def _parquet_ok(path, read=False):
         return True
     except Exception:
         return False
+
+
+def _count_sum(a32):
+    """(number of values, their sum) of a float32 array, summed as float64."""
+    a = a32.astype("float64")
+    ok = ~np.isnan(a)
+    return int(ok.sum()), float(a[ok].sum())
 
 
 @_keeps_zone
@@ -4071,7 +4088,7 @@ def verify_storage(sample=1500, full=False, zones=None):
         own = [e for e in listing(root) if e not in ROOT_ENTRIES]
         if own:
             add("layout", "INFO", "", f"your own entries in the main folder (never touched): {', '.join(own)}")
-        for e in sorted(ROOT_ENTRIES - set(listing(root)) - {"website"}):
+        for e in sorted(ROOT_ENTRIES - set(listing(root)) - {"website", "code"}):       # code/ exists only in the Colab layout
             add("layout", "FAIL", "", f"missing in the main folder: {e}")
         for e in listing(os.path.join(root, "data")):
             if e not in {"zones", "panel", "reference"}:
@@ -4204,10 +4221,9 @@ def verify_storage(sample=1500, full=False, zones=None):
             if age > 5:
                 add("tables", "WARN", code, f"day-ahead price ends {age} days ago ({str(last)[:10]}) -> run()")
             # the panel stores float32: the zone prices are compared at that precision
-            h32 = h.astype("float32").astype("float64")
+            # the panel stores float32: compared at that precision, summed in the same order on both sides
             zone_stats[code].update(p_count=int(h["P_DA"].count()), rows=len(h), last=str(last)[:10],
-                                    cols={c: (int(h32[c].count()), float(h32[c].sum())) for c in h32.columns})
-            del h32
+                                    cols={c: _count_sum(h[c].to_numpy(dtype="float32")) for c in h.columns})
             m = h["P_DA"].groupby(h.index.tz_localize(None).year).mean()
             zone_stats[code]["yearly"] = m.to_dict()
         else:
@@ -4267,15 +4283,15 @@ def verify_storage(sample=1500, full=False, zones=None):
         ver = _read_json(os.path.join(pdir, "VERSION.json"))
         if ver.get("code_version") != CODE_VERSION:
             add("versions", "FAIL", "", f"panel built with code {ver.get('code_version')}, this is {CODE_VERSION} -> finalize(COUNTRIES)")
-        notpass = {z: r for z, r in (ver.get("zones") or {}).items() if r != "PASS" and z in zones}
+        notpass = {z: r for z, r in (ver.get("zones") or {}).items() if r != "PASS" and z in zones and z not in absent}
         if notpass:
             add("panel", "WARN", "", f"zones not PASS at the last audit: {notpass}")
         p = pd.read_parquet(os.path.join(pdir, "panel_core_1h.parquet"))
         if ver.get("panel_rows") != len(p):
             add("panel", "FAIL", "", f"VERSION.json says {ver.get('panel_rows'):,} rows, the panel has {len(p):,}")
         gp = p.groupby("zone", observed=True).size()
-        pcols = [c for c in p.columns if c in PANEL_CORE_COLS]
-        stat = {c: p[c].astype("float64").groupby(p["zone"], observed=True).agg(["count", "sum"]) for c in pcols}
+        where = p.groupby("zone", observed=True).indices
+        stat = {c: p[c].to_numpy(dtype="float32") for c in p.columns if c in PANEL_CORE_COLS}
         del p
         n_col = 0
         yr = pd.read_csv(os.path.join(pdir, "panel_yearly.csv"))
@@ -4293,8 +4309,8 @@ def verify_storage(sample=1500, full=False, zones=None):
                     wrong.append(f"{c} (not in the panel)")
                     continue
                 n_col += 1
-                r = stat[c].loc[code]
-                if int(r["count"]) != cnt or not np.isclose(r["sum"], tot, rtol=1e-10, atol=1e-6):
+                cnt_p, tot_p = _count_sum(stat[c][where[code]])
+                if cnt_p != cnt or not np.isclose(tot_p, tot, rtol=1e-13, atol=0.0):
                     wrong.append(c)
             if wrong:
                 add("panel", "FAIL", code, f"panel differs from the zone table in: {', '.join(wrong[:6])}"
@@ -5480,5 +5496,101 @@ INSTITUTIONS = [
 ]
 
 
+# =============================================================================
+#  ONE CALL FOR THE REGULAR UPDATE (also without a person: server, scheduler)
+# =============================================================================
+def monthly_update(zones=None, research=True, check=True):
+    """The whole regular update in one call, made to run unattended:
+        credentials -> exchange rates -> download (zones with failed months are
+        asked a second time) -> audit and panel (finalize) -> research panel ->
+        storage check (verify_storage)
+    Nothing is asked on the keyboard. It stops before any download if the
+    ENTSO-E key or the exchange rates are missing (the stored data stay as
+    they are). Returns a report (dict) and writes it to audit/last_run.json;
+    one line per run is added to audit/run_history.csv.
+    report["status"]: "OK", "WARN" (finished, something needs a look: zones
+    with failed months, audit or storage warnings) or "FAIL" (not finished or
+    a check failed; the panel of the last good run stays in place)."""
+    global VERBOSE
+    zones = list(zones or COUNTRIES)
+    t0 = pd.Timestamp.now(tz="UTC")
+    rep = {"started": t0.isoformat(timespec="seconds"), "code_version": CODE_VERSION, "status": "FAIL",
+           "zones_asked": len(zones), "messages": [],
+           "credentials": {n: bool(v) for n, v in [("ENTSOE_API_KEY", ENTSOE_API_KEY or _secret("ENTSOE_API_KEY")),
+                                                    ("NTP_CLIENT_ID", NTP_CLIENT_ID), ("NTP_CLIENT_SECRET", NTP_CLIENT_SECRET),
+                                                    ("EPIAS_USERNAME", EPIAS_USERNAME), ("EPIAS_PASSWORD", EPIAS_PASSWORD)]}}
+
+    def done(status=None):
+        if status:
+            rep["status"] = status
+        rep["finished"] = pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")
+        rep["minutes"] = round((pd.Timestamp.now(tz="UTC") - t0).total_seconds() / 60, 1)
+        folder = os.path.join(root_dir(), "audit")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "last_run.json"), "w") as f:
+            json.dump(rep, f, indent=1, default=str)
+        hist = os.path.join(folder, "run_history.csv")
+        line = {k: rep.get(k, "") for k in ("started", "finished", "minutes", "code_version", "status", "zones_asked",
+                                            "zones_updated", "zones_incomplete", "audit_fail", "audit_warn",
+                                            "storage_fail", "storage_warn", "data_until")}
+        line["zones_incomplete"] = " ".join(rep.get("zones_incomplete", {}))
+        line["messages"] = " | ".join(rep["messages"])[:500]
+        pd.DataFrame([line]).to_csv(hist, mode="a", header=not os.path.exists(hist), index=False)
+        print("=" * 78 + f"\nUPDATE {rep['status']}  ({rep['minutes']} min)" + "".join(f"\n   {m}" for m in rep["messages"]))
+        return rep
+
+    try:
+        missing = [n for n, ok in rep["credentials"].items() if not ok]
+        if "ENTSOE_API_KEY" in missing:
+            rep["messages"].append("ENTSOE_API_KEY is not set -> nothing downloaded, nothing changed")
+            return done("FAIL")
+        if missing:
+            rep["messages"].append(f"credentials not set: {', '.join(missing)} -> these sources are not updated (stored data kept)")
+        print("=" * 78 + "\nexchange rates")
+        if not fx_check():
+            rep["messages"].append("exchange rates not available -> nothing downloaded, nothing changed; try again later")
+            return done("FAIL")
+        prev, VERBOSE = VERBOSE, False
+        try:
+            for attempt in (1, 2):                                   # zones with failed months are asked once more
+                run(zones)
+                st = _run_state()
+                pending = [z for z in zones if "finished" not in (st.get(z) or {})
+                           or pd.Timestamp(st[z]["finished"]) < t0 - pd.Timedelta(hours=RESUME_HOURS)]
+                if not pending:
+                    break
+        finally:
+            VERBOSE = prev
+        rep["zones_updated"] = len(zones) - len(pending)
+        rep["zones_incomplete"] = {}
+        for z in pending:
+            man = os.path.join(zone_location(z)[0], "output", "manifest.json")
+            rep["zones_incomplete"][z] = len(_json_or_empty(man).get("failures", [])) if os.path.exists(man) else "not downloaded"
+        if pending:
+            rep["messages"].append(f"zones with months that could not be fetched (asked again at the next update): {rep['zones_incomplete']}")
+        res = finalize(research=research)
+        summary, issues, built = res if res else (None, None, None)
+        if issues is not None:
+            rep["audit_fail"], rep["audit_warn"] = int((issues.level == "FAIL").sum()), int((issues.level == "WARN").sum())
+            rep["audit"] = summary["result"].value_counts().to_dict()
+            if "last" in summary:
+                last = summary["last"].dropna().astype(str).str[:10]
+                rep["data_until"] = f"{last.min()} .. {last.max()}" if len(last) else ""
+        rep["panel_built"] = built is not None
+        if not rep["panel_built"]:
+            rep["messages"].append("the audit found FAIL -> panel NOT rebuilt (the last good panel stays); see audit/audit_issues.csv")
+        if check:
+            c = verify_storage()
+            rep["storage_fail"], rep["storage_warn"] = int((c.level == "FAIL").sum()), int((c.level == "WARN").sum())
+            if rep["storage_fail"] or rep["storage_warn"]:
+                rep["messages"].append(f"storage check: {rep['storage_fail']} FAIL, {rep['storage_warn']} WARN; see audit/storage_check.csv")
+        fail = not rep["panel_built"] or rep.get("audit_fail") or rep.get("storage_fail") or rep["zones_updated"] == 0
+        warn = pending or rep.get("audit_warn") or rep.get("storage_warn") or missing
+        return done("FAIL" if fail else "WARN" if warn else "OK")
+    except Exception as ex:                                          # the report is written whatever happens
+        rep["messages"].append(f"stopped by an error: {type(ex).__name__}: {scrub(ex)[:300]}")
+        return done("FAIL")
+
+
 if __name__ == "__main__":
-    run(COUNTRIES)
+    sys.exit(0 if monthly_update()["status"] != "FAIL" else 1)

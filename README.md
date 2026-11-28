@@ -105,7 +105,7 @@ See [Handbook § 16](docs/HANDBOOK.md#16-research-methods-and-the-research-panel
 python tests/run_tests.py
 ```
 
-There are 24 offline tests, and no API key is needed because every source is simulated. One of them, the API contract test, checks every ENTSO-E request in every zone against the installed `entsoe-py`. Another runs the examples of the handbook, so the documentation stays correct. The suite passes under pandas 2.2, 2.3, 3.0 and 3.1. GitHub Actions runs the suite on every push.
+There are 25 offline tests, and no API key is needed because every source is simulated. One of them, the API contract test, checks every ENTSO-E request in every zone against the installed `entsoe-py`. Another runs the examples of the handbook, so the documentation stays correct. The suite passes under pandas 2.2, 2.3, 3.0 and 3.1. GitHub Actions runs the suite on every push.
 
 ## Citation
 

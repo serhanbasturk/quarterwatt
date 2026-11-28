@@ -95,7 +95,19 @@ python
 >>> qw.finalize()
 ```
 
-Without Google Drive, the data go to `./Quarterwatt/` in the current folder.
+Without Google Drive, the data go to `./Quarterwatt/` in the current folder. To keep them elsewhere (an external disk, a server), set `QUARTERWATT_DIR` to the full path of the folder.
+
+### Unattended (server, scheduler)
+
+`qw.monthly_update()` does the whole regular update in one call and asks nothing on the keyboard: credentials → exchange rates → download (zones with failed months are asked a second time) → audit and panel → research panel → storage check. It stops before any download if the ENTSO-E key or the exchange rates are missing. The report goes to `audit/last_run.json` (status `OK`, `WARN` or `FAIL`, with the reasons) and one line per run to `audit/run_history.csv`.
+
+```bash
+export QUARTERWATT_DIR=/data/Quarterwatt
+export ENTSOE_API_KEY=...          # also NTP_CLIENT_ID, NTP_CLIENT_SECRET, EPIAS_USERNAME, EPIAS_PASSWORD
+python scripts/monthly_update.py   # exit code 0 = finished, 1 = FAIL
+```
+
+Credentials are read from environment variables only; keep them in the secret store of the scheduler, never in a file of the project.
 
 ### How long does it take?
 
@@ -570,6 +582,7 @@ The column `licence` in `data_dictionary.csv` gives this per variable.
 | `load_panel(columns=None, zones=None)` | combined hourly panel, long format, UTC |
 | `update_reference(force=False)`, `load_reference(name)` | reference data (`'levies'`, `'slp'`, `'braeuer'`, `'institutions'`) |
 | `credentials_check()`, `api_check()`, `fx_check()` | diagnostics |
+| `monthly_update(zones=None, research=True, check=True)` | the whole regular update in one call, without a person; writes `audit/last_run.json` |
 | `clean_storage(delete=False)` | list (or remove) files the code no longer uses |
 | `verify_storage(sample=1500, full=False)` | check the whole project folder without changing data: layout, every month of every data set, damaged or left-over files, zone tables, panel and research tables recomputed from the zone tables, code versions, no keys in stored files; writes `audit/storage_check.csv` and `audit/storage_manifest.csv` |
 | `configure(code)` | switch the active zone (used internally; useful in your own loops) |
